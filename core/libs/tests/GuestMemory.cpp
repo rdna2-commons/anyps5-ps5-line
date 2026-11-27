@@ -1409,6 +1409,26 @@ static void CheckMapUnallocatedDirectMemory() {
     Require(sceKernelReleaseDirectMemory(phys, page) == 0);
 }
 
+static void CheckFixedNoOverwriteInsideReservation() {
+    constexpr std::size_t page = 0x4000;
+    constexpr int enomem = static_cast<int>(0x8002000cu);
+    void* reserved = nullptr;
+    Require(sceKernelReserveVirtualRange(&reserved, page * 4, 0, 0) == 0 && reserved != nullptr);
+    auto* base = static_cast<unsigned char*>(reserved);
+    void* inner = base + page;
+    Require(sceKernelReserveVirtualRange(&inner, page * 2, 0x90, 0) == 0 && inner == base + page);
+    std::int64_t phys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page, 0, 0, &phys) == 0);
+    void* mapped = base + page;
+    Require(sceKernelMapDirectMemory(&mapped, page, 3, 0x90, phys, 0) == 0 && mapped == base + page);
+    static_cast<unsigned char*>(mapped)[0] = 7;
+    Require(static_cast<unsigned char*>(mapped)[0] == 7);
+    void* again = base + page;
+    Require(sceKernelMapDirectMemory(&again, page, 3, 0x90, phys, 0) == enomem);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(reserved), page * 4) == 0);
+    Require(sceKernelReleaseDirectMemory(phys, page) == 0);
+}
+
 static void CheckDirectMemoryGpuProtBits() {
     constexpr std::size_t page = 0x4000;
     std::int64_t phys = 0;
@@ -4939,6 +4959,7 @@ int main(int argc, char** argv) {
     CheckDirectMemoryQuery();
     CheckMtypeprotect();
     CheckMapUnallocatedDirectMemory();
+    CheckFixedNoOverwriteInsideReservation();
     CheckMemoryPoolArguments();
     CheckHeapAlignment();
     CheckHeapReallocWithinTheBlock();
