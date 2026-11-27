@@ -502,7 +502,24 @@ void Amd64OnlyConverter::_convertSegment(
                 consumed.insert(taken.begin(), taken.end());
                 for (auto k = item.Index; k < matches.size() && matches[k].Offset < match.Offset + siteLength; ++k)
                     claimed.insert(k);
-            } catch (const CodegenException&) {
+            } catch (const CodegenException& failure) {
+                const std::string_view why = failure.what();
+                const bool crowded = why.find("Branch enters an AMD-only instruction") != std::string_view::npos ||
+                                     why.find("another stub already moved") != std::string_view::npos;
+                if (crowded && match.Length < Amd64OnlySubstitutionTable::kJmpRel32.Size) {
+                    WindowPlacer placer(seg, matches, ph, branchTargets, pendingIndices, claimed, *_matcher, _keepSegmentAccesses);
+                    auto placement = placer.Window(item.Index);
+                    if (!placement)
+                        placement = placer.Island(item.Index);
+                    if (placement) {
+                        for (auto& site : placement->Sites)
+                            result.Trampolines.push_back(std::move(site));
+                        claimed.insert(placement->Claimed.begin(), placement->Claimed.end());
+                        consumed.insert(placement->Consumed.begin(), placement->Consumed.end());
+                        replacementLength = placement->ReplacementLength;
+                        break;
+                    }
+                }
                 if (!substitution.Optional)
                     throw;
                 ++result.KeptCount;
