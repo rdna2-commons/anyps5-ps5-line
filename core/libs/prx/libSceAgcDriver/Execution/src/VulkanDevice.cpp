@@ -275,7 +275,7 @@ std::uint64_t fillCompletionSyncs = 0;
 void check(VkResult result, const char* operation) {
     if (result == VK_ERROR_DEVICE_LOST) Graphics::ReportDeviceLost();
     if (result != VK_SUCCESS) {
-        throw std::runtime_error(std::string(operation) + ": Vulkan result " + std::to_string(result));
+        throw Graphics::VulkanError(result, operation);
     }
 }
 

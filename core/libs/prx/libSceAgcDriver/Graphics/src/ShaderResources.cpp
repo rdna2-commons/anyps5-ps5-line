@@ -731,6 +731,7 @@ std::shared_ptr<StorageTexture> sampledStorageSource(const Context& context, con
     try {
         return cachedStorageTexture(context, {}, resource, 0, guestBytes);
     } catch (const std::exception& error) {
+        RethrowDeviceLost(error);
         counters.storageFallbacks.fetch_add(1, std::memory_order_relaxed);
         std::lock_guard lock(failures.mutex);
         if (failures.generations.size() < 4096 && failures.generations.emplace(surface, generation).second) std::fprintf(stderr, "[textures] sampled texture 0x%llx (%ux%u format %u) keeps the snapshot path: %s\n", static_cast<unsigned long long>(resource.baseAddress), resource.width, resource.height, resource.format, error.what());
@@ -1978,6 +1979,7 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
                     }
                 }
             } catch (const std::exception& error) {
+                RethrowDeviceLost(error);
                 std::fprintf(stderr, "[gpu] texture cache release stopped: %s\n", error.what());
             }
         }
@@ -4985,6 +4987,7 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
         try {
             guestMemory.RecordStagingCopies(*recorder);
         } catch (const std::exception& error) {
+            RethrowDeviceLost(error);
             std::fprintf(stderr, "[resources] staging copies of a reused build failed: %s\n", error.what());
             return finish(fast, false);
         }

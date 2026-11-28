@@ -848,6 +848,24 @@ void ReclaimSlabs() {
     Expect(mock.liveBytes == 0, "spare slab recovery leaked device memory");
 }
 
+void DeviceLostFallback() {
+    for (const auto result : {VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_DEVICE_LOST}) {
+        bool fallback = false;
+        bool fatal = false;
+        try {
+            try {
+                Check(result, "mock Vulkan call");
+            } catch (const std::exception& error) {
+                RethrowDeviceLost(error);
+                fallback = true;
+            }
+        } catch (const VulkanError& error) {
+            fatal = error.result == VK_ERROR_DEVICE_LOST;
+        }
+        Expect(fatal == (result == VK_ERROR_DEVICE_LOST) && fallback == !fatal, "device loss and recoverable pressure were not distinguished");
+    }
+}
+
 void AllocationFailure(VkResult initial, VkResult final, bool cached) {
     mock = MockDevice{};
     {
@@ -858,8 +876,10 @@ void AllocationFailure(VkResult initial, VkResult final, bool cached) {
         std::string failure;
         try {
             DeviceBuffer buffer(context, 4 * MiB, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        } catch (const std::exception& error) {
+        } catch (const VulkanError& error) {
             failure = error.what();
+            const bool retried = cached && (initial == VK_ERROR_OUT_OF_DEVICE_MEMORY || initial == VK_ERROR_OUT_OF_HOST_MEMORY);
+            Expect(error.result == (retried ? final : initial), "allocation failure lost its typed Vulkan result");
         }
         const bool reclaimed = cached && (initial == VK_ERROR_OUT_OF_DEVICE_MEMORY || initial == VK_ERROR_OUT_OF_HOST_MEMORY);
         Expect(mock.attempts == before + (reclaimed ? 2 : 1), "allocation retries were not bounded or a non-memory failure was retried");
@@ -1709,6 +1729,7 @@ int main(int argc, char** argv) {
         }
         SlabAllocationRecovery();
         ReclaimSlabs();
+        DeviceLostFallback();
         AllocationFailure(VK_ERROR_DEVICE_LOST, VK_ERROR_DEVICE_LOST, true);
         AllocationFailure(VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_DEVICE_LOST, true);
         AllocationFailureReportsHeapBudgets();

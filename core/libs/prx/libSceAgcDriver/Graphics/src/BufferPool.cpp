@@ -77,10 +77,9 @@ void freeMemoryOffLock(PFN_vkFreeMemory freeMemory, VkDevice device, VkDeviceMem
 
 thread_local std::uint64_t imageMemoryReleasedBytes = 0;
 
-class MemoryAllocationError : public std::runtime_error {
+class MemoryAllocationError : public VulkanError {
 public:
-    MemoryAllocationError(VkResult result, const char* details) : std::runtime_error(std::string("AGC graphics: ") + details + ": Vulkan result " + std::to_string(result)), result(result) {}
-    VkResult result;
+    MemoryAllocationError(VkResult result, const char* details) : VulkanError(result, std::string("AGC graphics: ") + details) {}
 };
 
 // APS5_BUFFER_POOL_SHARED=1: one tier for every size, as before the split.
