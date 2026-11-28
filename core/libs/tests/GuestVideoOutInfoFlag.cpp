@@ -24,6 +24,14 @@ static void SetEnvironment(const char* name, const char* value) {
 #endif
 }
 
+static void ClearEnvironment(const char* name) {
+#ifdef _WIN32
+    _putenv_s(name, "");
+#else
+    unsetenv(name);
+#endif
+}
+
 int main(int argc, char** argv) {
     Require(argc == 2, "usage: guest_video_out_info_flag_tests none|info|override");
     const std::string mode = argv[1];
@@ -33,6 +41,7 @@ int main(int argc, char** argv) {
     const std::uint32_t measured = (display.w >= 3840 || display.h >= 2160) ? 2u : 1u;
     SDL_QuitSubSystem(SDL_INIT_VIDEO);
     if (mode == "override") SetEnvironment("APS5_OUTPUT_RESOLUTION", "1920x1080");
+    else ClearEnvironment("APS5_OUTPUT_RESOLUTION");
     VideoOutTestEnvironment environment;
     {
         std::ofstream param("app0/sce_sys/param.json", std::ios::binary);
