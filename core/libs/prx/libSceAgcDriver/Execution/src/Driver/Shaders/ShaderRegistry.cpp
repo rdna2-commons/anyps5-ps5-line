@@ -2828,6 +2828,10 @@ void Driver::ResolveGraphicsStagesAbi(std::span<const Shader* const> stages, std
         transaction.Commit();
         return;
     }
+    if (LazyShaderPreparation()) {
+        transaction.Commit();
+        return;
+    }
     auto prepared = PrepareGraphicsStages(decoded, localDevice->Target(), true);
     if (decoded.state.stages.path == Graphics::ShaderPath::Vertex) {
         for (const auto& stage : prepared) {

@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MapImportGate.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/AdaptiveStaging.hpp"
@@ -791,6 +792,7 @@ std::optional<std::uint32_t> coherentImportType(const Context& context, std::uin
 }
 
 const char* bindImport(const Context& context, HostImport& entry, VkExternalMemoryHandleTypeFlagBits handleType, const void* import, std::uint32_t importTypes, bool& allocated, VkResult& failure, bool hostCoherent = false) {
+    PerformanceTimer timing("Resources.BindImport");
     const auto failed = [&](const char* step, VkResult result) -> const char* {
         if (entry.buffer) context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, entry.buffer, nullptr);
         if (allocated && entry.memory) MemoryAccounting::Free(context, entry.memory);
@@ -827,12 +829,15 @@ const char* bindImport(const Context& context, HostImport& entry, VkExternalMemo
     VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &flags};
     allocation.allocationSize = entry.bytes;
     allocation.memoryTypeIndex = type;
+    timing.Mark("create_buffer");
     if (const auto result = MemoryAccounting::Allocate(context, allocation, "guest memory import", &entry.memory); result != VK_SUCCESS) return failed("vkAllocateMemory", result);
+    timing.Mark("allocate_memory", entry.bytes);
     allocated = true;
     entry.memoryType = allocation.memoryTypeIndex;
     if (const auto result = context.Function<PFN_vkBindBufferMemory>("vkBindBufferMemory")(context.device, entry.buffer, entry.memory, 0); result != VK_SUCCESS) return failed("vkBindBufferMemory", result);
     const VkBufferDeviceAddressInfo addressInfo{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, entry.buffer};
     entry.address = context.Function<PFN_vkGetBufferDeviceAddressKHR>("vkGetBufferDeviceAddressKHR")(context.device, &addressInfo);
+    timing.Mark("bind_memory");
     if (entry.address == 0) return failed("vkGetBufferDeviceAddressKHR", VK_ERROR_UNKNOWN);
     return nullptr;
 }
@@ -1288,6 +1293,7 @@ ImportSettle& settleFor(const Context& context, HostImports& state) {
 std::atomic<std::uint64_t> settledImports{0};
 
 const char* settleImport(const Context& context, HostImports& state, const HostImport& entry, VkResult& result) {
+    PerformanceTimer timing("Resources.SettleImport");
     std::unique_lock queueLock(*context.settleQueueMutex);
     auto& settle = settleFor(context, state);
     if (settle.settleTarget == VK_NULL_HANDLE) {
@@ -2494,6 +2500,7 @@ bool reserveLabelImport(const Context& context, HostImports& state, const GuestA
 }
 
 const HostImport* importRunAt(const Context& context, HostImports& state, ImportRun run, bool joined, std::uint64_t address, const GuestAllocations::Lease& lease, std::uint64_t end, bool evict, ImportRequester requester) {
+    PerformanceTimer importTiming("Resources.HostImport");
     auto& counts = state.counts[static_cast<std::size_t>(requester)];
     const auto base = run.base;
     const auto bytes = run.bytes;
@@ -2641,8 +2648,11 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     };
 #ifdef _WIN32
     // Drivers pin imported pages, so every page must be committed and accessible.
+    importTiming.Mark("admission");
     const GuestArena::HostImportAccess importAccess(reinterpret_cast<void*>(base), static_cast<std::size_t>(bytes));
+    importTiming.Mark("open_host_access");
     const auto pages = importPages(base, bytes);
+    importTiming.Mark("host_page_query");
     if (!pages.committed) return failedImport();
     const bool writable = pages.writable;
     if (!writable && pages.readOnly) return failedImport();
@@ -2674,13 +2684,17 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
 #else
     if (!GuestMemory::Accessible(reinterpret_cast<const void*>(base), static_cast<std::size_t>(bytes), true)) return failedImport();
 #endif
+    importTiming.Mark("adjust_alias");
     VkResult result = VK_SUCCESS;
     const char* step = nullptr;
 #ifdef _WIN32
     const auto watching = importWatching(context, state, entry.alias != nullptr, writable, bytes);
     const bool settled = watching.settled;
+    static const bool directAliasWatch = std::getenv("APS5_DIRECT_ALIAS_WRITE_WATCH") != nullptr;
+    const bool separateTrackedAlias = directAliasWatch && pages.shared && entry.alias != nullptr;
 #else
     const auto watching = importWatching(context, state, false, true, bytes);
+    constexpr bool separateTrackedAlias = false;
 #endif
     const bool watchedHostPointer = watching.hostPointer;
     const bool watchedDmaBuf = watching.dmaBuf;
@@ -2699,7 +2713,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         }
 #endif
         return step == nullptr;
-    }, watchedHostPointer);
+    }, watchedHostPointer, true, separateTrackedAlias);
 #ifndef _WIN32
     if (dmaBufOnly) {
         const bool hostFallback = GuestArena::GuestArenaSharedBackingHostFallback_nid_no_patch(static_cast<std::uintptr_t>(base), static_cast<std::size_t>(bytes));
@@ -2757,6 +2771,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         }
     }
 #endif
+    importTiming.Mark("create_and_track");
     entry.unwatched = step == nullptr && !(entry.dmaBuf ? watchedDmaBuf : watchedHostPointer);
     if (step != nullptr) {
 #ifdef _WIN32
@@ -4119,6 +4134,7 @@ const char* heapCopyReason(bool overBudget, bool watched) {
 // registered Range object changed (a protection change). Null when the range cannot be mirrored. An
 // existing writable mirror's blocks are appended to `blocks` for the caller's one compare of every
 std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::shared_ptr<const GuestAllocations::Range>& range, std::vector<RefreshBlock>& blocks, bool heap, std::uint64_t begin = 0, std::uint64_t bytes = 0, bool joinedHeap = false) {
+    PerformanceTimer trace("Resources.AcquireMirror");
     auto selected = *range;
     if (bytes != 0) {
         Require(begin >= range->address && bytes <= range->bytes && begin - range->address <= range->bytes - bytes, "heap mirror selection exceeds its registered range");
@@ -4148,12 +4164,14 @@ std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::sh
         }
         if (refreshSparseMirror(*mirror, blocks)) return mirror;
     }
+    trace.Mark("lookup");
     Pieces pieces;
     if (!GuestMemory::Accessible(reinterpret_cast<const void*>(selected.address), selected.bytes, range->HostWritable() && !heap)) {
         if (!heap || !sparseMirrorsEnabled()) return nullptr;
         pieces = GuestMemory::DescribeCommitted(selected.address, selected.bytes).ranges;
         if (pieces.empty()) return nullptr;
     }
+    trace.Mark("committed_ranges");
     const bool sparse = !pieces.empty();
     mirror = std::make_shared<ImageMirror>();
     mirror->base = selected.address;
@@ -4189,8 +4207,10 @@ std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::sh
             }
             return nullptr;
         }
+        trace.Mark("collect_writes");
         mirror->watchedSerial.store(serial, std::memory_order_relaxed);
         if (context.sparseBinding && context.sparseResidencyBuffer && context.sparseResidencyAliased) backed = GuestNonzeroBlocks(sparse ? clipPieces(pieces, mirror->base, mirror->base + mirror->bytes) : GuestRuns{{mirror->base, mirror->base + mirror->bytes}});
+        trace.Mark("find_nonzero_blocks");
         auto need = blockBytes(backed);
         reserveHeapBytes(selected.address, selected.bytes, need);
         try {
@@ -4213,6 +4233,7 @@ std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::sh
             reserveHeapBytes(selected.address, selected.bytes, need);
         }
         mirror->accounted = need;
+        trace.Mark("allocate_resident_buffer");
     }
     if (mirror->resident != nullptr) {
         {
@@ -4226,6 +4247,7 @@ std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::sh
                 mirror->resident->MarkChanged(first / ResidentBuffer::BlockBytes * ResidentBuffer::BlockBytes, (last + ResidentBuffer::BlockBytes - 1) / ResidentBuffer::BlockBytes * ResidentBuffer::BlockBytes);
             }
         }
+        trace.Mark("read_resident_blocks");
         mirror->committed = std::move(pieces);
         std::lock_guard lock(state.mutex);
         ++state.rebuilds;
@@ -5812,6 +5834,7 @@ void stampSpaceUse(HostImports& state, const GuestBufferMemory::AddressSpace& sp
 }
 
 void GuestBufferMemory::AcquireRegistered() {
+    PerformanceTimer trace("Resources.AddressSpace");
     struct BuildingScope {
         explicit BuildingScope(GuestBufferMemory* self) {
             buildingBufferMemory = self;
@@ -5829,7 +5852,8 @@ void GuestBufferMemory::AcquireRegistered() {
     ensurePinWaiter();
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     auto& timing = ThreadAddressTiming();
-    const auto lap = [&](double& into, std::chrono::steady_clock::time_point& from) {
+    const auto lap = [&](double& into, std::chrono::steady_clock::time_point& from, const char* phase) {
+        trace.Mark(phase);
         if (!profile) return;
         const auto now = std::chrono::steady_clock::now();
         into += std::chrono::duration<double, std::micro>(now - from).count();
@@ -5940,10 +5964,10 @@ void GuestBufferMemory::AcquireRegistered() {
             spaces.hits.fetch_add(1, std::memory_order_relaxed);
             ensureRetention();
             space = std::move(current);
-            lap(timing.leaseUs, at);
+            lap(timing.leaseUs, at, "lease");
             for (const auto& range : space->copied) addCopiedRange(range);
             regionsSorted = sortedLookup;
-            lap(timing.importsUs, at);
+            lap(timing.importsUs, at, "imports");
             // Writable mirrors are compared with guest memory per build, as acquireMirror does for
             // an existing mirror. The preparation may wait for recorded work, whose completions can
             // retire an import the space's regions point at: UploadFinish re-checks the epoch
@@ -5954,13 +5978,13 @@ void GuestBufferMemory::AcquireRegistered() {
                 const auto& region = space->base[index];
                 if (prepareRefresh(*region.mirror, region.begin, region.end - region.begin)) appendBlocks(blocks, *region.mirror, region.begin, region.end - region.begin);
             }
-            lap(timing.mirrorsUs, at);
+            lap(timing.mirrorsUs, at, "mirrors");
         }
     }
     if (space == nullptr) {
         // Pending GPU results in these ranges are stored when Upload prepares each region.
         lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
-        lap(timing.leaseUs, at);
+        lap(timing.leaseUs, at, "lease");
         {
             auto& state = Imports();
             std::lock_guard lock(state.mutex);
@@ -5974,7 +5998,7 @@ void GuestBufferMemory::AcquireRegistered() {
             // re-checks every pointer instead of trusting it.
             importsEpoch = state.epoch;
         }
-        lap(timing.importsUs, at);
+        lap(timing.importsUs, at, "imports");
         // One pass in the registry's (ascending) order, so the regions come out sorted for AddSnapshot.
         // The import lock is taken per range: a mirror's preparation may wait for recorded work, which
         // must not happen under it.
@@ -6022,7 +6046,7 @@ void GuestBufferMemory::AcquireRegistered() {
                 std::lock_guard lock(state.mutex);
                 pieces = budgetedImportPieces(context, state, *range, lease);
             }
-            lap(timing.importsUs, at);
+            lap(timing.importsUs, at, "imports");
             if (!pieces.empty()) {
                 const auto firstImported = imported.size();
                 for (const auto& piece : pieces) if (piece.entry != nullptr) imported.emplace_back(piece.begin, piece.end);
@@ -6034,7 +6058,7 @@ void GuestBufferMemory::AcquireRegistered() {
                         part.direct = piece.entry;
                     } else {
                         part.mirror = acquireMirror(context, range, blocks, true, piece.begin, piece.end - piece.begin);
-                        lap(timing.mirrorsUs, at);
+                        lap(timing.mirrorsUs, at, "mirrors");
                         Require(part.mirror != nullptr, "a partial heap import has no mirror for its remaining bytes");
                         mirrored = true;
                         if (part.mirror->sparse) {
@@ -6056,7 +6080,7 @@ void GuestBufferMemory::AcquireRegistered() {
             }
             if (mirrorsEnabled() && !WasEvicted(range->address)) {
                 region.mirror = acquireMirror(context, range, blocks, range->releasable);
-                lap(timing.mirrorsUs, at);
+                lap(timing.mirrorsUs, at, "mirrors");
                 if (region.mirror != nullptr) {
                     mirrored = true;
                     if (region.mirror->sparse) {
@@ -6119,7 +6143,7 @@ void GuestBufferMemory::AcquireRegistered() {
             std::fflush(stderr);
             std::abort();
         }
-        lap(timing.importsUs, at);
+        lap(timing.importsUs, at, "imports");
         if (addressSpaceCacheEnabled()) {
             // Published only while the imports the regions point at stand: the table entries below
             // read them, and a retire during the pass (a mirror preparation's sync) has already
@@ -6187,14 +6211,15 @@ void GuestBufferMemory::AcquireRegistered() {
             }
         }
     }
+    trace.Mark("publish");
     std::vector<std::pair<std::size_t, std::uint64_t>> checked;
     if (served) checked = refreshHeapRuns(*space, blocks);
     else refreshHeapMirrors(heaps, blocks);
-    lap(timing.mirrorsUs, at);
+    lap(timing.mirrorsUs, at, "refresh_mirrors");
     const auto copiedBefore = Mirrors().blocksCopied;
     compareBlocks(blocks);
     for (const auto& [run, collected] : checked) space->verified[run].store(collected, std::memory_order_relaxed);
-    lap(timing.compareUs, at);
+    lap(timing.compareUs, at, "compare");
     if (profile) {
         timing.blocksCompared += blocks.size();
         timing.blocksCopied += Mirrors().blocksCopied - copiedBefore;

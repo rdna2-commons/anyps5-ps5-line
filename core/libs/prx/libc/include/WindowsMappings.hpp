@@ -13,6 +13,7 @@
 #include <cstring>
 #include <mutex>
 #include <map>
+#include <set>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -118,14 +119,19 @@ public:
         reset(reinterpret_cast<std::uintptr_t>(address), bytes);
     }
 
-    void MapZero(void* address, std::size_t bytes) {
+    void MapZero(void* address, std::size_t bytes, bool coarse = false) {
         std::lock_guard lock(mutex);
         if (zeroSection == nullptr && (zeroSection = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READONLY, 0, static_cast<DWORD>(pageBytes), nullptr)) == nullptr) fail("create the read-only zero guest page");
         const auto start = reinterpret_cast<std::uintptr_t>(address);
         reset(start, bytes);
-        for (auto cursor = start; cursor < start + bytes; cursor += pageBytes) {
-            split(cursor, pageBytes);
-            if (!map(zeroSection, GetCurrentProcess(), reinterpret_cast<void*>(cursor), 0, pageBytes, MEM_REPLACE_PLACEHOLDER, PAGE_READONLY, nullptr, 0)) fail("map the read-only zero guest page");
+        const auto end = start + bytes;
+        for (auto cursor = start; cursor < end;) {
+            const bool grouped = coarse && cursor % chunkBytes == 0 && end - cursor >= chunkBytes;
+            if (grouped && zeroChunkSection == nullptr && (zeroChunkSection = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READONLY, 0, static_cast<DWORD>(chunkBytes), nullptr)) == nullptr) fail("create the read-only zero guest chunk");
+            const auto size = grouped ? chunkBytes : pageBytes;
+            mapZeroView(cursor, size, grouped ? zeroChunkSection : zeroSection);
+            if (grouped) coarseZeroBlocks.insert(cursor);
+            cursor += size;
         }
     }
 
@@ -248,6 +254,7 @@ public:
 
     void SetProtection(std::uintptr_t address, std::size_t bytes, DWORD protection) {
         std::lock_guard lock(mutex);
+        if (protection != PAGE_READONLY) splitCoarseZero(address, address + bytes, false);
         disown(address, address + bytes);
         collectableRanges.clear();
         for (auto it = views.lower_bound(address); it != views.end() && it->first < address + bytes; ++it) {
@@ -360,11 +367,22 @@ public:
 
     bool ResidentSpan(std::uintptr_t address, std::size_t bytes, std::uintptr_t* start, std::uintptr_t* end) {
         std::lock_guard lock(mutex);
+        const auto limit = address + bytes;
+        auto first = limit;
+        auto last = address;
         auto run = residentRuns.upper_bound(address);
         if (run != residentRuns.begin() && std::prev(run)->second.end > address) --run;
-        if (run == residentRuns.end() || run->first >= address + bytes) return false;
-        *start = run->first;
-        for (; run != residentRuns.end() && run->first < address + bytes; ++run) *end = run->second.end;
+        for (; run != residentRuns.end() && run->first < limit; ++run) {
+            first = std::min(first, run->first);
+            last = std::max(last, run->second.end);
+        }
+        for (auto coarse = coarseZeroBlocks.lower_bound(address & ~(chunkBytes - 1)); coarse != coarseZeroBlocks.end() && *coarse < limit; ++coarse) {
+            first = std::min(first, *coarse);
+            last = std::max(last, *coarse + chunkBytes);
+        }
+        if (first >= last) return false;
+        *start = first;
+        *end = last;
         return true;
     }
 
@@ -1701,7 +1719,30 @@ private:
         return address + memory.RegionSize;
     }
 
+    void mapZeroView(std::uintptr_t address, std::size_t bytes, HANDLE section) {
+        split(address, bytes);
+        if (!map(section, GetCurrentProcess(), reinterpret_cast<void*>(address), 0, bytes, MEM_REPLACE_PLACEHOLDER, PAGE_READONLY, nullptr, 0)) fail("map read-only zero guest memory");
+    }
+
+    void splitCoarseZero(std::uintptr_t first, std::uintptr_t end, bool partialOnly) {
+        for (auto block = coarseZeroBlocks.lower_bound(first & ~(chunkBytes - 1)); block != coarseZeroBlocks.end() && *block < end;) {
+            const auto start = *block;
+            const auto stop = start + chunkBytes;
+            if (partialOnly && first <= start && stop <= end) {
+                ++block;
+                continue;
+            }
+            const auto memory = query(start);
+            if (memory.AllocationBase != reinterpret_cast<void*>(start) || memory.RegionSize != chunkBytes || memory.State != MEM_COMMIT || memory.Type != MEM_MAPPED || memory.Protect != PAGE_READONLY)
+                throw std::runtime_error("coarse zero mapping no longer matches its host allocation");
+            if (!unmap(GetCurrentProcess(), reinterpret_cast<void*>(start), MEM_PRESERVE_PLACEHOLDER)) fail("release coarse zero mapping");
+            block = coarseZeroBlocks.erase(block);
+            for (auto page = start; page < stop; page += pageBytes) mapZeroView(page, pageBytes, zeroSection);
+        }
+    }
+
     void reset(std::uintptr_t address, std::size_t bytes) {
+        splitCoarseZero(address, address + bytes, true);
         disown(address, address + bytes);
         forgetOwnedPending(address, address + bytes);
         forgetZero(address, address + bytes);
@@ -1744,6 +1785,7 @@ private:
             if (allocationEnd > end || query(allocationEnd).AllocationBase == memory.AllocationBase) throw std::runtime_error("guest release truncates a host allocation");
             if (memory.Type == MEM_MAPPED) {
                 if (!unmap(GetCurrentProcess(), reinterpret_cast<void*>(cursor), MEM_PRESERVE_PLACEHOLDER)) fail("unmap shared guest page");
+                coarseZeroBlocks.erase(cursor);
                 for (auto found = views.lower_bound(cursor); found != views.end() && found->first < allocationEnd;) {
                     if (found->second.page != nullptr) std::erase(found->second.page->aliases, found->first);
                     found = views.erase(found);
@@ -1810,6 +1852,7 @@ private:
     Ranges cleanRanges;
     Ranges collectableRanges;
     Ranges privateAllocations;
+    std::set<std::uintptr_t> coarseZeroBlocks;
 #ifdef APS5_COUNT_MAPPING_QUERIES
     std::uint64_t collectSystemCalls = 0;
     std::uint64_t collectPieces = 0;
@@ -1841,6 +1884,7 @@ private:
 #endif
     Lock mutex;
     HANDLE zeroSection = nullptr;
+    HANDLE zeroChunkSection = nullptr;
     AllocateFunction allocate = nullptr;
     MapFunction map = nullptr;
     UnmapFunction unmap = nullptr;

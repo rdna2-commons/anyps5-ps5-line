@@ -2042,6 +2042,24 @@ void CheckImportWindowTouchIsNotAStore() {
     Require(StoreUnchangedSinceLastCollect(base + 4096, 4096, synced) && StoreUnchangedSinceLastCollect(base + 0x3000, Block - 0x3000, synced), "a store after the import window marked other pages as stored");
 }
 
+void CheckSeparateTrackedAliasImport() {
+    void* memory = AllocateWatched(3 * Block);
+    const auto base = reinterpret_cast<std::uint64_t>(memory);
+    auto* bytes = static_cast<volatile std::uint8_t*>(memory);
+    std::memset(memory, 0x11, 3 * Block);
+    const auto synced = CollectWritesUncached(base, 3 * Block);
+    Require(synced != 0, "the separate alias range is not tracked");
+    Require(ImportWatched(base, 3 * Block, [&] {
+        bytes[0x100] = 0x11;
+        bytes[Block + 0x2000] = 0x22;
+        return true;
+    }, true, false, true), "the separate alias import failed");
+    Require(Watched(base, 3 * Block), "the separate alias import removed write tracking");
+    Require(StoredOver(base, 4096, synced), "a same-value guest store during the separate alias import was missed");
+    Require(StoredOver(base + Block + 0x2000, 4096, synced), "a changed guest store during the separate alias import was missed");
+    Require(UnchangedSince(base + 2 * Block, Block, synced), "the separate alias import stamped an untouched block");
+}
+
 #if defined(__APPLE__) || defined(__linux__)
 void ResolveUnderGpuMutex(std::uintptr_t begin, std::uintptr_t end) {
     const std::lock_guard held(GpuMutex());
@@ -2989,6 +3007,7 @@ int main(int argc, char** argv) {
         CheckWidenedCollectBesideUncommittedPages();
 #endif
         CheckImportWindow();
+        CheckSeparateTrackedAliasImport();
         CheckImportWindowTouchIsNotAStore();
         CheckImportWindowZeroPages();
         CheckImportWindowOtherThread();
