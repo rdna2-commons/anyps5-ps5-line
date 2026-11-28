@@ -11,69 +11,10 @@
 #include <iterator>
 #include <limits>
 #include <utility>
-#include <condition_variable>
-#include <deque>
-#include <mutex>
-#include <thread>
 
 namespace AgcDriver::Graphics {
 
 namespace {
-
-struct AsyncFree {
-    struct Item {
-        PFN_vkFreeMemory freeMemory;
-        VkDevice device;
-        VkDeviceMemory memory;
-    };
-    std::mutex mutex;
-    std::condition_variable ready;
-    std::deque<Item> items;
-    std::atomic<std::size_t> pending{0};
-
-    static AsyncFree& Get() {
-        static auto* instance = [] {
-            auto* created = new AsyncFree();
-            std::thread([created] {
-                for (;;) {
-                    Item item;
-                    {
-                        std::unique_lock lock(created->mutex);
-                        created->ready.wait(lock, [&] { return !created->items.empty(); });
-                        item = created->items.front();
-                        created->items.pop_front();
-                    }
-                    MemoryAccounting::Free(item.freeMemory, item.device, item.memory);
-                    created->pending.fetch_sub(1, std::memory_order_release);
-                }
-            }).detach();
-            return created;
-        }();
-        return *instance;
-    }
-};
-
-bool asyncImageFree() {
-    static const bool enabled = std::getenv("APS5_ASYNC_IMAGE_FREE") != nullptr;
-    return enabled;
-}
-
-void freeMemoryOffLock(PFN_vkFreeMemory freeMemory, VkDevice device, VkDeviceMemory memory) noexcept {
-    if (asyncImageFree()) {
-        try {
-            auto& queue = AsyncFree::Get();
-            {
-                std::lock_guard lock(queue.mutex);
-                queue.items.push_back({freeMemory, device, memory});
-            }
-            queue.pending.fetch_add(1, std::memory_order_relaxed);
-            queue.ready.notify_one();
-            return;
-        } catch (...) {
-        }
-    }
-    MemoryAccounting::Free(freeMemory, device, memory);
-}
 
 thread_local std::uint64_t imageMemoryReleasedBytes = 0;
 
@@ -280,7 +221,7 @@ void BufferPool::PutImageMemory(VkDeviceMemory memory, VkDeviceSize bytes, std::
     if (memory == VK_NULL_HANDLE) return;
     imageMemoryReleasedBytes += bytes;
     if (!imagePooled(bytes, memoryType)) {
-        freeMemoryOffLock(freeMemory, device, memory);
+        MemoryAccounting::Free(freeMemory, device, memory);
         return;
     }
     BufferAllocation allocation{VK_NULL_HANDLE, memory, nullptr, 0, bytes, static_cast<std::size_t>(bytes), 0, memoryProperties.memoryTypes[memoryType].propertyFlags};
@@ -471,7 +412,7 @@ VkDeviceSize BufferPool::destroy(const BufferAllocation& allocation, bool retain
     // Device-local allocations (see DeviceBuffer) are never mapped.
     if (allocation.mapping != nullptr) unmap(device, allocation.memory);
     if (allocation.buffer != VK_NULL_HANDLE) destroyBuffer(device, allocation.buffer, nullptr);
-    freeMemoryOffLock(freeMemory, device, allocation.memory);
+    MemoryAccounting::Free(freeMemory, device, allocation.memory);
     return allocation.allocationBytes;
 }
 
