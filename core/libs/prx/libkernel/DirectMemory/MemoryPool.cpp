@@ -71,6 +71,7 @@ struct PhysicalMemoryPool {
 
         std::lock_guard<std::mutex> lock(_mutex);
         const size_t pageCount = static_cast<size_t>(alignedLen / kPage);
+        if (cur < _firstMaybeFree * kPage && !RoundUp(static_cast<uint64_t>(_firstMaybeFree) * kPage, align, cur)) return SCE_KERNEL_ERROR_EAGAIN;
 
         while (cur <= end && alignedLen <= end - cur) {
             size_t lastUsed;
@@ -258,6 +259,8 @@ private:
 
     void _mark(size_t first, size_t count, bool used) {
         for (size_t i = 0; i < count; ++i) _used[first + i] = used;
+        if (!used) _firstMaybeFree = std::min(_firstMaybeFree, first);
+        else if (_firstMaybeFree >= first && _firstMaybeFree < first + count) _firstMaybeFree = _nextFreePage(first + count, kNumPages);
     }
 
     void _commit(uint64_t start, uint64_t len, int type) {
@@ -334,6 +337,7 @@ private:
     std::mutex _mutex;
     std::condition_variable _claimFinished;
     bool _used[kNumPages] = {};
+    size_t _firstMaybeFree = 0;
     BlockMap _blocks;
 };
 
