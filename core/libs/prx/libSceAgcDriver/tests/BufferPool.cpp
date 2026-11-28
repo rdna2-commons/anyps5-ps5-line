@@ -920,6 +920,48 @@ VkDeviceSize mockCacheReclaim(VkDeviceSize bytes, bool newImage) {
     return reclaimMock.externalBytes;
 }
 
+void CacheReclaimBackoff() {
+    mock = MockDevice{};
+    reclaimMock = ReclaimMock{};
+    {
+        auto context = mockContext();
+        context.cacheReclaim = mockCacheReclaim;
+        BufferPool pool(context);
+        VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        allocation.allocationSize = 4 * MiB;
+        allocation.memoryTypeIndex = 0;
+        mock.limit = 2 * MiB;
+        const auto refuse = [&](bool newImage) {
+            reclaimMock.newImage = newImage;
+            try {
+                static_cast<void>(pool.AllocateMemory(allocation, "backoff test", std::nullopt, nullptr, newImage));
+                Expect(false, "a refused allocation unexpectedly succeeded");
+            } catch (const VulkanError& error) {
+                Expect(error.result == VK_ERROR_OUT_OF_DEVICE_MEMORY, "backoff changed the allocation error");
+            }
+        };
+        refuse(false);
+        for (int i = 0; i < 64; ++i) refuse(false);
+        Expect(reclaimMock.requests == 1, "empty reclaim was repeated during backoff");
+        refuse(true);
+        Expect(reclaimMock.requests == 2, "image creation did not get a separate reclaim attempt");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1050));
+        refuse(false);
+        Expect(reclaimMock.requests == 3, "reclaim did not resume after backoff");
+        mock.limit = 10 * MiB;
+        ExternalAllocation(8 * MiB);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1050));
+        reclaimMock.newImage = false;
+        const auto recovered = pool.AllocateMemory(allocation, "backoff recovery");
+        Expect(recovered != VK_NULL_HANDLE && reclaimMock.requests == 4, "reclaim could not recover after backoff");
+        mockFreeMemory(VK_NULL_HANDLE, recovered, nullptr);
+        mock.limit = 2 * MiB;
+        refuse(false);
+        Expect(reclaimMock.requests == 5, "successful reclaim did not clear backoff");
+    }
+    Expect(mock.liveBytes == 0, "backoff test leaked memory");
+}
+
 void CacheReclaimRecovery() {
     Expect(BufferPool::ReclaimTarget(4 * MiB) == 260 * MiB, "a 4 MiB request does not ask the caches for 256 MiB on top of itself");
     Expect(BufferPool::ReclaimTarget(512 * MiB) == 1024 * MiB, "a 512 MiB request does not ask the caches for twice its size");
@@ -1670,6 +1712,10 @@ void TableLookups() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--reclaim-backoff") {
+            CacheReclaimBackoff();
+            return failures == 0 ? 0 : 1;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--memory-accounting") {
             MemoryAccountingChecks();
             MemoryAccountingBufferReuse();

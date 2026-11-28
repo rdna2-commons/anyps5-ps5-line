@@ -88,6 +88,22 @@ bool sharedTiers() {
     return shared;
 }
 
+std::int64_t reclaimBackoffMs() {
+    static const auto delay = [] {
+        const char* value = std::getenv("APS5_RECLAIM_BACKOFF_MS");
+        if (value == nullptr) return std::int64_t{0};
+        char* end = nullptr;
+        const auto parsed = std::strtoll(value, &end, 10);
+        if (end == value || *end != '\0' || parsed <= 0) return std::int64_t{0};
+        return std::min<std::int64_t>(parsed, 1000);
+    }();
+    return delay;
+}
+
+std::int64_t reclaimNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 bool exactSizes() {
     static const bool exact = std::getenv("APS5_NO_BUFFER_CLASSES") != nullptr;
     return exact;
@@ -152,7 +168,14 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
         }
     }
     if (exhausted(result)) {
-        if (cacheReclaim != nullptr) released = cacheReclaim(ReclaimTarget(allocation.allocationSize), newImage);
+        if (cacheReclaim != nullptr) {
+            const auto delay = reclaimBackoffMs();
+            auto& retryAfter = reclaimRetryAfter[newImage ? 1u : 0u];
+            if (delay == 0 || reclaimed != 0 || reclaimNowMs() >= retryAfter.load(std::memory_order_relaxed)) {
+                released = cacheReclaim(ReclaimTarget(allocation.allocationSize), newImage);
+                if (delay != 0) retryAfter.store(released == 0 ? reclaimNowMs() + delay : 0, std::memory_order_relaxed);
+            }
+        }
         if (reuse && reuse(allocation.memoryTypeIndex)) return VK_NULL_HANDLE;
         if (released != 0) {
             reclaimed += trim();

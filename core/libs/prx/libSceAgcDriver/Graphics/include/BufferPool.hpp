@@ -169,6 +169,7 @@ private:
     static std::size_t MaxSlots();
     std::size_t maxSlots;
     VkDeviceSize (*cacheReclaim)(VkDeviceSize bytes, bool newImage);
+    std::array<std::atomic<std::int64_t>, 2> reclaimRetryAfter{};
     VkDevice device;
     PFN_vkUnmapMemory unmap;
     PFN_vkDestroyBuffer destroyBuffer;
