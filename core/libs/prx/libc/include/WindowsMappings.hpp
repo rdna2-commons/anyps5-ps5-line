@@ -1029,6 +1029,23 @@ private:
         return false;
     }
 
+    bool allZero(std::uintptr_t start, std::uintptr_t end) const {
+        if (zeroPages.empty()) return false;
+        start &= ~std::uintptr_t{4095};
+        end = (end + 4095) & ~std::uintptr_t{4095};
+        while (start < end) {
+            const auto chunk = start & ~(chunkBytes - 1);
+            const auto stop = std::min(end, chunk + chunkBytes);
+            const auto found = zeroPages.find(chunk);
+            if (found == zeroPages.end()) return false;
+            for (auto bit = (start - chunk) >> 12; bit < (stop - chunk) >> 12; ++bit) {
+                if ((found->second[bit >> 6] >> (bit & 63) & 1) == 0) return false;
+            }
+            start = stop;
+        }
+        return true;
+    }
+
     bool stillZero(std::uintptr_t page) const {
         const auto found = zeroPages.find(page & ~(chunkBytes - 1));
         if (found == zeroPages.end()) return false;
@@ -1467,6 +1484,11 @@ private:
         const auto run = std::prev(residentRuns.upper_bound(address));
         const auto start = run->first;
         const auto stop = run->second.end;
+        // Fence the run before deciding what to copy, so no CPU write lands after the zero check.
+        DWORD previous;
+        if (!VirtualProtect(reinterpret_cast<void*>(start), stop - start, PAGE_READONLY, &previous)) fail("fence resident guest pages");
+        harvestZero(start, stop);
+        const bool zero = allZero(start, stop);
         disown(start, stop);
         forgetOwnedPending(start, stop);
         forgetZero(start, stop);
@@ -1487,12 +1509,13 @@ private:
             if (indexed) staged.emplace(std::make_pair(run->second.key, view.offset), slot);
             created.emplace_back(std::move(shared), std::move(slot));
         }
-        DWORD previous;
-        if (!VirtualProtect(reinterpret_cast<void*>(start), stop - start, PAGE_READONLY, &previous)) fail("fence resident guest pages");
         const auto section = views.at(start).section;
         auto window = open(section->handle, views.at(start).offset, stop - start);
-        if (query(reinterpret_cast<std::uintptr_t>(window.bytes)).State == MEM_RESERVE && !VirtualAlloc(window.bytes, stop - start, MEM_COMMIT, PAGE_READWRITE)) fail("commit direct memory pages");
-        std::memcpy(window.bytes, reinterpret_cast<const void*>(start), stop - start);
+        // Uncommitted section pages read as zero, so a run that is still all zero needs no copy.
+        const auto backing = query(reinterpret_cast<std::uintptr_t>(window.bytes));
+        const bool uncommitted = backing.State == MEM_RESERVE && backing.RegionSize >= stop - start;
+        if (backing.State == MEM_RESERVE && !VirtualAlloc(window.bytes, stop - start, MEM_COMMIT, PAGE_READWRITE)) fail("commit direct memory pages");
+        if (!(zero && uncommitted)) std::memcpy(window.bytes, reinterpret_cast<const void*>(start), stop - start);
         close(window);
         if (!VirtualFree(reinterpret_cast<void*>(start), stop - start, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail("release resident guest pages");
         physical.merge(staged);
@@ -1752,8 +1775,13 @@ private:
         forgetClean(address, end);
         breakRun(address);
         breakRun(end);
-        breakView(address);
-        breakView(end);
+        // A range inside one placeholder borders no view it could cut, so it needs no view breaking.
+        const auto whole = query(address);
+        const bool inOnePlaceholder = whole.State == MEM_RESERVE && reinterpret_cast<std::uintptr_t>(whole.BaseAddress) + whole.RegionSize >= end;
+        if (!inOnePlaceholder) {
+            breakView(address);
+            breakView(end);
+        }
         if (const auto run = residentRuns.find(address); run != residentRuns.end() && run->second.end == end) {
             const auto memory = query(address);
             if (reinterpret_cast<std::uintptr_t>(memory.AllocationBase) != address) throw std::runtime_error("cannot release part of a host allocation");
@@ -1767,6 +1795,14 @@ private:
             if (allocationEnd != end || query(end).AllocationBase == memory.AllocationBase) throw std::runtime_error("guest release truncates a host allocation");
             evict(run);
             if (!VirtualFree(reinterpret_cast<void*>(address), bytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail("release private guest memory");
+            return;
+        }
+        if (inOnePlaceholder) {
+            const auto& memory = whole;
+            // The whole range lies in one placeholder: cut it out with at most two splits and no further queries.
+            const auto base = reinterpret_cast<std::uintptr_t>(memory.AllocationBase);
+            if (base != address && !VirtualFree(reinterpret_cast<void*>(base), address - base, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail("split guest placeholder prefix");
+            if (reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize != end && !VirtualFree(reinterpret_cast<void*>(address), bytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) fail("split guest placeholder suffix");
             return;
         }
         for (auto cursor = address; cursor < end;) {
