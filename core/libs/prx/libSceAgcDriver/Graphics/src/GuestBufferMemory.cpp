@@ -830,8 +830,11 @@ const char* bindImport(const Context& context, HostImport& entry, VkExternalMemo
     allocation.allocationSize = entry.bytes;
     allocation.memoryTypeIndex = type;
     timing.Mark("create_buffer");
+    const auto allocStart = std::chrono::steady_clock::now();
     if (const auto result = MemoryAccounting::Allocate(context, allocation, "guest memory import", &entry.memory); result != VK_SUCCESS) return failed("vkAllocateMemory", result);
     timing.Mark("allocate_memory", entry.bytes);
+    static const bool traceAlloc = std::getenv("APS5_TRACE_IMPORT_ALLOC") != nullptr;
+    if (traceAlloc) std::fprintf(stderr, "[import-alloc] 0x%llx+0x%llx alias %d %.3f ms\n", static_cast<unsigned long long>(entry.base), static_cast<unsigned long long>(entry.bytes), entry.alias != nullptr ? 1 : 0, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - allocStart).count());
     allocated = true;
     entry.memoryType = allocation.memoryTypeIndex;
     if (const auto result = context.Function<PFN_vkBindBufferMemory>("vkBindBufferMemory")(context.device, entry.buffer, entry.memory, 0); result != VK_SUCCESS) return failed("vkBindBufferMemory", result);
@@ -2501,6 +2504,7 @@ bool reserveLabelImport(const Context& context, HostImports& state, const GuestA
 
 const HostImport* importRunAt(const Context& context, HostImports& state, ImportRun run, bool joined, std::uint64_t address, const GuestAllocations::Lease& lease, std::uint64_t end, bool evict, ImportRequester requester) {
     PerformanceTimer importTiming("Resources.HostImport");
+    const auto runStart = std::chrono::steady_clock::now();
     auto& counts = state.counts[static_cast<std::size_t>(requester)];
     const auto base = run.base;
     const auto bytes = run.bytes;
@@ -2839,6 +2843,16 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     }
     for (auto it = state.refusals.lower_bound({base, 0}); it != state.refusals.end() && it->first.first < base + bytes;) it = it->first.first + it->first.second <= base + bytes ? state.refusals.erase(it) : std::next(it);
     if (trace) std::fprintf(stderr, "[gpu] host import of 0x%llx+0x%llx ok (%zu live, %.1f MiB live, %.1f MiB ever)%s by %s\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), state.imports.size() + 1, state.liveBytes / 1048576.0, importedBytes / 1048576.0, joined ? ", joined at bind" : "", ImportRequesterName(requester));
+#ifdef _WIN32
+    static const bool traceRun = std::getenv("APS5_TRACE_IMPORT_ALLOC") != nullptr;
+    if (traceRun) {
+        FILETIME created{}, exited{}, kernel{}, user{}, nowTime{};
+        GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
+        GetSystemTimePreciseAsFileTime(&nowTime);
+        const auto ticks = [](FILETIME t) { return (static_cast<std::uint64_t>(t.dwHighDateTime) << 32u) | t.dwLowDateTime; };
+        std::fprintf(stderr, "[import-run] t=%.3f tid %lu 0x%llx+0x%llx by %s ranges %zu alias %d settled %d total %.3f ms\n", (ticks(nowTime) - ticks(created)) / 1e7, GetCurrentThreadId(), static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), ImportRequesterName(requester), entry.ranges.size(), entry.alias != nullptr ? 1 : 0, settled ? 1 : 0, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - runStart).count());
+    }
+#endif
     entry.joined = joined;
     entry.lastUse = ++state.useCounter;
     state.pendingImports.insert(base);
@@ -5563,7 +5577,8 @@ std::shared_ptr<HostImport> UnregisteredHostImport(const Context& context, std::
     return std::shared_ptr<HostImport>(holder, &holder->node.mapped());
 }
 
-bool ImportMappedRanges(const Context& context, const GuestAllocations::Mapped& ranges, std::uint64_t generation, bool adoptDevice) {
+bool ImportMappedRanges(const Context& context, const GuestAllocations::Mapped& ranges, std::uint64_t generation, bool adoptDevice, std::uint64_t largest) {
+    static const bool traceMapImport = std::getenv("APS5_TRACE_IMPORT_ALLOC") != nullptr;
     if (context.hostImportAlignment == 0) return true;
     ensurePinWaiter();
     const bool withoutGpu = !GuestMemory::GpuMutex().HeldByThisThread();
@@ -5576,15 +5591,19 @@ bool ImportMappedRanges(const Context& context, const GuestAllocations::Mapped& 
         current = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
         refreshImports(context, state, current);
     } else if (state.refreshedGeneration > generation) {
+        if (traceMapImport) std::fprintf(stderr, "[map-import] skipped all: refreshed generation %llu > %llu\n", static_cast<unsigned long long>(state.refreshedGeneration), static_cast<unsigned long long>(generation));
         return true;
     }
     for (const auto& mapped : ranges) {
         const auto range = mapped.lock();
-        if (range == nullptr || range->bytes <= 0x10000) continue;
-        if (current.empty()) current = GuestAllocations::GuestAllocationsAcquireMapped_nid_no_patch(ranges);
-        if (leasedRangeOwner(current, range->address) != range) continue;
+        const bool chunked = largest != std::numeric_limits<std::uint64_t>::max();
+        if (range == nullptr || (!chunked && range->bytes <= 0x10000)) continue;
+        const auto why = [&](const char* reason) { if (traceMapImport) std::fprintf(stderr, "[map-import] 0x%llx+0x%zx: %s\n", static_cast<unsigned long long>(range->address), range->bytes, reason); };
+        const auto acquire = [&] { return chunked ? GuestAllocations::GuestAllocationsAcquire_nid_postfix() : GuestAllocations::GuestAllocationsAcquireMapped_nid_no_patch(ranges); };
+        if (current.empty()) current = acquire();
+        if (leasedRangeOwner(current, range->address) != range) { why("not the lease owner"); continue; }
         try {
-            auto run = importRun(current, range->address, std::numeric_limits<std::uint64_t>::max(), effectiveBudget(context, state));
+            auto run = importRun(current, range->address, largest, effectiveBudget(context, state));
             std::optional<MapImportGate::ImportHold> hold;
             if (withoutGpu) {
                 auto stripes = MapImportGate::StripesOf(run.base, run.base + run.bytes);
@@ -5596,27 +5615,29 @@ bool ImportMappedRanges(const Context& context, const GuestAllocations::Mapped& 
                     MapImportGate::RunUnlockedHookForTest();
                     lock.lock();
                     if (state.device != context.device || state.watchDevice != context.device) return false;
-                    if (state.refreshedGeneration > generation) return true;
-                    current = GuestAllocations::GuestAllocationsAcquireMapped_nid_no_patch(ranges);
+                    if (state.refreshedGeneration > generation) { why("refreshed while holding"); return true; }
+                    current = acquire();
                     owned = leasedRangeOwner(current, range->address) == range;
                     if (!owned) break;
-                    run = importRun(current, range->address, std::numeric_limits<std::uint64_t>::max(), effectiveBudget(context, state));
+                    run = importRun(current, range->address, largest, effectiveBudget(context, state));
                     if (hold->Covers(run.base, run.base + run.bytes)) break;
                     MapImportGate::CountRetry();
                     stripes |= MapImportGate::StripesOf(run.base, run.base + run.bytes);
                 }
-                if (!owned) continue;
+                if (!owned) { why("ownership changed"); continue; }
             }
             const bool replacing = wouldRetireImport(state, run);
             if (withoutGpu) {
                 const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{run.base, run.base + run.bytes}}};
-                if (replacing || StorageTexture::UnwatchHookLocksGpu(span)) return false;
+                if (replacing || StorageTexture::UnwatchHookLocksGpu(span)) { why(replacing ? "would retire an import" : "unwatch hook locks gpu"); return false; }
             } else if (replacing) {
                 current = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
                 if (leasedRangeOwner(current, range->address) != range) continue;
             }
-            if (!state.importedAtMap.emplace(range->address, range->bytes).second && findImport(state, range->address, range->address + range->bytes) == nullptr) continue;
-            importAllocation(context, state, range->address, current, ImportRequester::Map, 0, false);
+            if (!state.importedAtMap.emplace(range->address, range->bytes).second && findImport(state, range->address, range->address + range->bytes) == nullptr) { why("tried at map before"); continue; }
+            if (chunked && findImport(state, run.base, run.base + run.bytes) != nullptr) { why("covered"); continue; }
+            const auto* made = importAllocation(context, state, range->address, current, ImportRequester::Map, 0, false, largest);
+            why(made == nullptr ? "importAllocation refused" : "imported");
         } catch (const DmaBufImportFailure&) {
             throw;
         } catch (const std::exception& error) {

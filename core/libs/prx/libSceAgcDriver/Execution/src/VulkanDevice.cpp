@@ -3158,6 +3158,10 @@ bool VulkanDevice::ImportGuestMemory(const GuestAllocations::Mapped& ranges, std
     return Graphics::ImportMappedRanges(graphicsContext(), ranges, generation, adoptDevice);
 }
 
+bool VulkanDevice::CatchUpGuestMemory(const GuestAllocations::Mapped& ranges, std::uint64_t largest) {
+    return Graphics::ImportMappedRanges(graphicsContext(), ranges, std::numeric_limits<std::uint64_t>::max(), false, largest);
+}
+
 void VulkanDevice::PrepareForReplacement() {
     GuestMemory::AssertGpuLockHeld("VulkanDevice::PrepareForReplacement");
     require(state->recorder != nullptr && Graphics::Recorder::Active() == state->recorder.get(), "device replacement requires its active recorder");

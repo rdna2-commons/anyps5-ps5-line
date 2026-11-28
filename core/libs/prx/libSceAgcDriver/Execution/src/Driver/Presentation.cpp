@@ -8,8 +8,19 @@
 #include <algorithm>
 #include "prx/libSceAgcDriver/Execution/include/TracyZone.hpp"
 #include <cstdlib>
+#include "prx/libc/include/HostThread.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
+#include <atomic>
+#include <limits>
+#include <chrono>
+#include <cstdio>
+#include <thread>
 
 namespace AgcDriver::DriverDetail {
+
+namespace {
+std::atomic<bool> catchUpPresented{false};
+}
 
 std::uint32_t Driver::ReserveEopFlip(const FlipInfo& info) {
     std::lock_guard lock(mutex);
@@ -78,6 +89,110 @@ void Driver::AttachWindow(const PresentationWindow& window) {
     }
     device = std::make_shared<VulkanDevice>(&window);
     timing.Mark("vulkan_device_create");
+    static const bool catchUp = std::getenv("APS5_CATCHUP_IMPORTS") != nullptr;
+    if (!catchUp) return;
+    std::weak_ptr<VulkanDevice> created = device.Load();
+    try {
+        Libc::StartHostThread([created] {
+            const auto minBytes = std::getenv("APS5_CATCHUP_MIN_MIB") != nullptr ? std::strtoull(std::getenv("APS5_CATCHUP_MIN_MIB"), nullptr, 10) << 20u : std::uint64_t{16} << 20u;
+            static const bool afterPresent = std::getenv("APS5_CATCHUP_AT_ATTACH") == nullptr;
+            for (int wait = 0; afterPresent && !catchUpPresented.load(std::memory_order_acquire) && wait < 2000; ++wait) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            if (const char* delay = std::getenv("APS5_CATCHUP_DELAY_MS")) std::this_thread::sleep_for(std::chrono::milliseconds(std::strtoull(delay, nullptr, 10)));
+            const auto started = std::chrono::steady_clock::now();
+            const auto generation = std::numeric_limits<std::uint64_t>::max();
+            std::vector<std::weak_ptr<const GuestAllocations::Range>> pending;
+            {
+                const auto lease = GuestAllocations::GuestAllocationsAcquireRegistered_nid_postfix();
+                for (const auto& range : lease) {
+                    if (range != nullptr && range->gpu && range->bytes >= minBytes) pending.push_back(range);
+                }
+            }
+            std::size_t accepted = 0;
+            std::size_t declined = 0;
+            std::uint64_t acceptedBytes = 0;
+            for (const auto& candidate : pending) {
+                const auto range = candidate.lock();
+                if (range == nullptr) continue;
+                const GuestAllocations::Mapped one{range};
+                bool done = false;
+                for (int attempt = 0; attempt < 8 && !done; ++attempt) {
+                    const auto current = created.lock();
+                    if (current == nullptr || Driver::Get().device.Load() != current) return;
+                    try {
+                        done = current->ImportGuestMemory(one, generation, false);
+                    } catch (const std::exception& error) {
+                        std::fprintf(stderr, "[catchup] import failed: %s\n", error.what());
+                        return;
+                    }
+                    if (!done) std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                }
+                if (done) {
+                    ++accepted;
+                    acceptedBytes += range->bytes;
+                } else {
+                    ++declined;
+                }
+            }
+            std::fprintf(stderr, "[catchup] %zu ranges (%.1f MiB) accepted, %zu declined, %.3f s\n", accepted, acceptedBytes / 1048576.0, declined, std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+            const auto chunk = std::getenv("APS5_CATCHUP_CHUNK_MIB") != nullptr ? std::strtoull(std::getenv("APS5_CATCHUP_CHUNK_MIB"), nullptr, 10) << 20u : std::uint64_t{8} << 20u;
+            if (chunk == 0) return;
+            const auto pooled = std::chrono::steady_clock::now();
+            const auto poolSeconds = std::getenv("APS5_CATCHUP_POOL_SECONDS") != nullptr ? std::strtod(std::getenv("APS5_CATCHUP_POOL_SECONDS"), nullptr) : 8.0;
+            std::size_t passes = 0;
+            std::size_t chunks = 0;
+            std::size_t refused = 0;
+            std::uint64_t lastPooled = 0;
+            int unchanged = 0;
+            while (std::chrono::duration<double>(std::chrono::steady_clock::now() - pooled).count() < poolSeconds) {
+                std::vector<std::weak_ptr<const GuestAllocations::Range>> heads;
+                std::uint64_t pooledBytes = 0;
+                {
+                    const auto lease = GuestAllocations::GuestAllocationsAcquireRegistered_nid_postfix();
+                    std::uint64_t covered = 0;
+                    for (const auto& range : lease) {
+                        if (range == nullptr || !range->gpu || range->bytes >= minBytes) continue;
+                        pooledBytes += range->bytes;
+                        if (range->address < covered) continue;
+                        heads.push_back(range);
+                        covered = range->address + chunk;
+                    }
+                }
+                ++passes;
+                static const int stablePasses = std::getenv("APS5_CATCHUP_POOL_STABLE") != nullptr ? std::atoi(std::getenv("APS5_CATCHUP_POOL_STABLE")) : 4;
+                if (pooledBytes != lastPooled) {
+                    lastPooled = pooledBytes;
+                    unchanged = 0;
+                    if (stablePasses != 0) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                        continue;
+                    }
+                } else if (stablePasses == 0 || ++unchanged != stablePasses) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    continue;
+                }
+                {
+                    const auto passStart = std::chrono::steady_clock::now();
+                    for (const auto& candidate : heads) {
+                        const auto range = candidate.lock();
+                        if (range == nullptr) continue;
+                        const auto current = created.lock();
+                        if (current == nullptr || Driver::Get().device.Load() != current) return;
+                        try {
+                            if (current->CatchUpGuestMemory(GuestAllocations::Mapped{range}, chunk)) ++chunks;
+                            else ++refused;
+                        } catch (const std::exception& error) {
+                            std::fprintf(stderr, "[catchup] pool import failed: %s\n", error.what());
+                            return;
+                        }
+                    }
+                    std::fprintf(stderr, "[catchup] pool pass at +%.3f s: %zu heads over %.1f MiB of small ranges, %.3f s\n", std::chrono::duration<double>(passStart - pooled).count(), heads.size(), pooledBytes / 1048576.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - passStart).count());
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            std::fprintf(stderr, "[catchup] pool: %zu passes, %zu heads passed, %zu refused\n", passes, chunks, refused);
+        }).detach();
+    } catch (const std::system_error&) {
+    }
 }
 
 void Driver::TracePresent(std::uint32_t width, std::uint32_t height) {
@@ -88,6 +203,7 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
     if (PerformanceTrace::Configured()) PerformanceTrace::Present(window.width, window.height, device.Load().get());
     PerformanceContext timingContext(window.timing.get());
     PerformanceTimer timing("Driver.Present");
+    catchUpPresented.store(true, std::memory_order_release);
     static thread_local bool pinned = false;
     if (!pinned) {
         pinned = true;
