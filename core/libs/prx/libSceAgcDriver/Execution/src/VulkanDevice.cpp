@@ -2015,7 +2015,18 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         state->drawInputsInPlace = std::getenv("APS5_NO_DRAW_INPUTS_IN_PLACE") == nullptr && (std::getenv("APS5_DRAW_INPUTS_IN_PLACE") != nullptr || DrawInputsInPlaceUsable(driverProperties.driverID, windows));
         const char* inPlaceBelow = std::getenv("APS5_DRAW_INPUTS_IN_PLACE_BELOW");
         state->drawInputsInPlaceBelow = std::getenv("APS5_NO_DRAW_INPUTS_IN_PLACE") != nullptr ? 0 : inPlaceBelow != nullptr ? static_cast<std::size_t>(std::strtoull(inPlaceBelow, nullptr, 10)) : DrawInputsInPlaceBelow(driverProperties.driverID, windows);
-        if (!compileOnly) Graphics::SetHostImportWindow(8ull << 20u);
+        if (!compileOnly) {
+            static const auto windowMiB = [] {
+                const char* value = std::getenv("APS5_HOST_IMPORT_WINDOW_MIB");
+                if (value == nullptr) return 8ull;
+                char* end = nullptr;
+                const auto size = std::strtoull(value, &end, 10);
+                require(end != value && *end == '\0' && size >= 8 && size <= 256 && (size & (size - 1)) == 0,
+                    "APS5_HOST_IMPORT_WINDOW_MIB must be a power of two from 8 through 256");
+                return size;
+            }();
+            Graphics::SetHostImportWindow(windowMiB << 20u);
+        }
         if (!compileOnly) Graphics::SetHostImportMaxBytes(maintenance3.maxMemoryAllocationSize);
         if (!compileOnly) Pm4::RequestImportableGds(state->hostPointerImport && state->properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
 #ifdef _WIN32
@@ -3145,6 +3156,10 @@ VulkanDevice::PipelineAhead VulkanDevice::ComputePipelineAhead(const ShaderRecom
 bool VulkanDevice::ImportGuestMemory(const GuestAllocations::Mapped& ranges, std::uint64_t generation, bool adoptDevice) {
     if (adoptDevice) GuestMemory::AssertGpuLockHeld("VulkanDevice::ImportGuestMemory");
     return Graphics::ImportMappedRanges(graphicsContext(), ranges, generation, adoptDevice);
+}
+
+bool VulkanDevice::CatchUpGuestMemory(const GuestAllocations::Mapped& ranges, std::uint64_t largest) {
+    return Graphics::ImportMappedRanges(graphicsContext(), ranges, std::numeric_limits<std::uint64_t>::max(), false, largest);
 }
 
 void VulkanDevice::PrepareForReplacement() {

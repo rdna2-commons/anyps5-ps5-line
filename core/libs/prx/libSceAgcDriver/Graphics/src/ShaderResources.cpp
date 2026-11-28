@@ -2138,6 +2138,7 @@ std::size_t ShaderResources::RefreshStorageChangedOutsideWatch() {
 }
 
 ShaderResources::ShaderResources(const Context& context, std::span<const CompiledShader> shaders, const ColorTarget& target, std::uint32_t colorAttachments, std::uint64_t indexAddress, std::size_t indexBytes, std::span<const GuestMemorySnapshot> snapshots, bool deviceStaging) : context(context), guestMemory(context) {
+    PerformanceTimer timing("Resources.BuildDraw");
     drawBuild = true;
     const bool addressTables = std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && std::ranges::any_of(shader.program->bindings, [](const auto& binding) { return binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable; }); });
     if (deviceStaging && !addressTables) {
@@ -2145,7 +2146,9 @@ ShaderResources::ShaderResources(const Context& context, std::span<const Compile
         guestMemory.AllowPassStaging();
     }
     prepareAddressBindings(shaders, snapshots);
+    timing.Mark("address_bindings");
     build(shaders, &target, colorAttachments, indexAddress, indexBytes);
+    timing.Mark("descriptors");
 }
 
 ShaderResources::ShaderResources(const Context& context, const CompiledShader& compute, std::span<const GuestMemorySnapshot> snapshots) : ShaderResources(context, compute, snapshots, false) {}

@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/HandoffSpin.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WriteWatchCoverage.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include "ThreadOwned.hpp"
@@ -2968,7 +2969,8 @@ void Rewatch(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
 #endif
 }
 
-bool ImportWatched(std::uint64_t address, std::size_t bytes, const std::function<bool()>& import, bool staysWatched, bool importMayWriteGuest) {
+bool ImportWatched(std::uint64_t address, std::size_t bytes, const std::function<bool()>& import, bool staysWatched, bool importMayWriteGuest, bool separateTrackedAlias) {
+    PerformanceTimer timing("Resources.ImportWatch");
     if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return import();
     if (!staysWatched) {
         constexpr std::uint64_t page = 4096;
@@ -2986,6 +2988,7 @@ bool ImportWatched(std::uint64_t address, std::size_t bytes, const std::function
     const auto first = address & ~(page - 1);
     const auto stop = (address + bytes + page - 1) & ~(page - 1);
     const bool covered = tracker.covers(first, static_cast<std::size_t>(stop - first));
+    timing.Mark("preflight");
     const auto runImport = [&] {
 #if defined(__APPLE__)
         const OwnHostWrite own;
@@ -3016,10 +3019,15 @@ bool ImportWatched(std::uint64_t address, std::size_t bytes, const std::function
             begin = end;
         }
     }
-    std::vector<std::uint64_t> hashes(static_cast<std::size_t>((stop - first) / page), 0);
-    for (const auto& [begin, end] : spans) CheckRange(reinterpret_cast<const void*>(begin), static_cast<std::size_t>(end - begin), 1, false);
-    std::vector<std::uint8_t> unknown(hashes.size(), 0);
-    HashPages(first, spans, hashes, unknown);
+    std::vector<std::uint64_t> hashes;
+    std::vector<std::uint8_t> unknown;
+    if (!separateTrackedAlias) {
+        hashes.resize(static_cast<std::size_t>((stop - first) / page));
+        unknown.resize(hashes.size());
+        for (const auto& [begin, end] : spans) CheckRange(reinterpret_cast<const void*>(begin), static_cast<std::size_t>(end - begin), 1, false);
+        HashPages(first, spans, hashes, unknown);
+    }
+    timing.Mark("hash_snapshot", bytes);
     const auto failWalk = importWalkFailureForTest.load(std::memory_order_acquire);
     const auto failSpan = importWalkFailureSpanForTest.load(std::memory_order_acquire);
     const auto failsWalk = [&](int walk, std::uint64_t begin, std::uint64_t end) {
@@ -3037,12 +3045,14 @@ bool ImportWatched(std::uint64_t address, std::size_t bytes, const std::function
         return true;
     });
     leave(leaving);
+    timing.Mark("collect_before");
     if (!runImport()) return false;
+    timing.Mark("native_import", bytes);
     bumpSubscriptions(first, stop - first, WriteBumpSource::Import);
     const WindowCopy window{first, hashes, {}, StampKind::ImportWindow, unknown};
     leaving.clear();
     std::erase_if(spans, [&](const auto& span) {
-        if (failsWalk(2, span.first, span.second) || !walkWrites(tracker, span.first, span.second, StampKind::Cpu, true, &window)) {
+        if (failsWalk(2, span.first, span.second) || !walkWrites(tracker, span.first, span.second, StampKind::Cpu, true, separateTrackedAlias ? nullptr : &window)) {
             leaving.push_back(span);
             return true;
         }
@@ -3058,6 +3068,7 @@ bool ImportWatched(std::uint64_t address, std::size_t bytes, const std::function
         unwatchedFrom = end;
     }
     if (unwatchedFrom < stop) unwatchLocked(tracker, unwatchedFrom, static_cast<std::size_t>(stop - unwatchedFrom));
+    timing.Mark("collect_after");
     return true;
 }
 

@@ -178,10 +178,11 @@ std::size_t PayloadOffset(std::size_t keyBytes) {
     return (sizeof(FileHeader) + keyBytes + alignment - 1) / alignment * alignment;
 }
 
+using SharedPlanHashes = std::array<std::uint64_t, 2>;
+
 class SharedPlanTable {
 public:
-    std::shared_ptr<const IrResourcePlan> Get(std::span<const std::byte> payload, std::uint64_t shaderHash) {
-        const auto hashes = HashBytes<2>(payload, {0u, 0x5eed0003ull});
+    std::shared_ptr<const IrResourcePlan> Get(std::span<const std::byte> payload, const SharedPlanHashes& hashes, std::uint64_t shaderHash) {
         const Key key{hashes[0], hashes[1], payload.size(), shaderHash};
         {
             std::lock_guard lock(mutex);
@@ -1520,7 +1521,7 @@ std::vector<std::byte> wrapEntry(std::span<const std::byte> key, std::span<const
     return file;
 }
 
-LoadStatus unwrapEntry(std::span<const std::byte> file, std::span<const std::byte> key, std::span<const std::byte>& payload) {
+LoadStatus unwrapEntry(std::span<const std::byte> file, std::span<const std::byte> key, std::span<const std::byte>& payload, SharedPlanHashes* sharedPlanHashes = nullptr) {
     if (file.size() < sizeof(FileHeader)) return LoadStatus::Rejected;
     FileHeader header;
     std::memcpy(&header, file.data(), sizeof(header));
@@ -1535,7 +1536,12 @@ LoadStatus unwrapEntry(std::span<const std::byte> file, std::span<const std::byt
     payload = file.subspan(payloadOffset);
     if (HashBytes(storedKey) != header.keyHash) return LoadStatus::Rejected;
     if (storedKey.size() != key.size() || !std::equal(storedKey.begin(), storedKey.end(), key.begin())) return LoadStatus::KeyMismatch;
-    if (HashBytes(payload) != header.payloadHash) return LoadStatus::Rejected;
+    if (sharedPlanHashes != nullptr) {
+        *sharedPlanHashes = HashBytes<2>(payload, {0u, 0x5eed0003ull});
+        if ((*sharedPlanHashes)[0] != header.payloadHash) return LoadStatus::Rejected;
+    } else if (HashBytes(payload) != header.payloadHash) {
+        return LoadStatus::Rejected;
+    }
     return LoadStatus::Loaded;
 }
 
@@ -1571,9 +1577,10 @@ public:
         std::shared_ptr<const IrResourcePlan> plan;
         load(key, [&](std::span<const std::byte> file, std::shared_ptr<const void>) {
             std::span<const std::byte> payload;
-            const auto status = unwrapEntry(file, key, payload);
+            SharedPlanHashes hashes;
+            const auto status = unwrapEntry(file, key, payload, &hashes);
             if (status != LoadStatus::Loaded) return status;
-            plan = sharedPlans().Get(payload, shaderHash);
+            plan = sharedPlans().Get(payload, hashes, shaderHash);
             return plan != nullptr ? LoadStatus::Loaded : LoadStatus::Rejected;
         }, planHits, planMisses, planLoadFailures);
         return plan;

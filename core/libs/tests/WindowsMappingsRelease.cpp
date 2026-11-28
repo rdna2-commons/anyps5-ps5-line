@@ -240,6 +240,44 @@ static void CheckSectionEndingLessThanAPageEarlyIsMapped() {
     CloseHandle(section);
 }
 
+static void CheckCoarseZeroMappings() {
+    constexpr std::size_t chunk = 0x200000;
+    constexpr std::size_t page = 0x4000;
+    auto& mappings = GuestArena::WindowsMappings::Get();
+    auto* reserved = static_cast<unsigned char*>(mappings.Reserve(nullptr, 3 * chunk));
+    Require(reserved != nullptr);
+    const auto start = (reinterpret_cast<std::uintptr_t>(reserved) + chunk - 1) & ~static_cast<std::uintptr_t>(chunk - 1);
+    auto* base = reinterpret_cast<unsigned char*>(start);
+    mappings.MapZero(base, 2 * chunk, true);
+    std::uintptr_t first = 0;
+    std::uintptr_t last = 0;
+    Require(mappings.ResidentSpan(start + page, page, &first, &last) && first == start && last == start + chunk);
+    mappings.Reset(base + page, page);
+    mappings.Commit(base + page, page, PAGE_READWRITE, page, true);
+    base[page] = 53;
+    Require(base[page - 1] == 0 && base[2 * page] == 0);
+    Require(!mappings.ResidentSpan(start + page, page, &first, &last));
+    DWORD previous = 0;
+    Require(!VirtualProtect(base + chunk + page, page, PAGE_READWRITE, &previous));
+    mappings.SetProtection(start + chunk + page, page, PAGE_NOACCESS);
+    Require(VirtualProtect(base + chunk + page, page, PAGE_NOACCESS, &previous) && previous == PAGE_READONLY);
+    mappings.Reset(base + chunk + 2 * page, page);
+    Require(VirtualProtect(base + chunk + page, page, PAGE_READONLY, &previous) && previous == PAGE_NOACCESS);
+    Require(base[chunk + page] == 0 && base[chunk + 3 * page] == 0 && base[page] == 53);
+    mappings.Reset(base, 2 * chunk);
+    Require(VirtualFree(reserved, 3 * chunk, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS));
+    Require(VirtualFree(reserved, 0, MEM_RELEASE));
+
+    reserved = static_cast<unsigned char*>(mappings.Reserve(nullptr, 3 * chunk));
+    Require(reserved != nullptr);
+    base = reinterpret_cast<unsigned char*>((reinterpret_cast<std::uintptr_t>(reserved) + chunk - 1) & ~static_cast<std::uintptr_t>(chunk - 1));
+    mappings.MapZero(base, 2 * chunk, true);
+    mappings.Reset(base, 2 * chunk);
+    Require(!mappings.ResidentSpan(reinterpret_cast<std::uintptr_t>(base), 2 * chunk, &first, &last));
+    Require(VirtualFree(reserved, 3 * chunk, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS));
+    Require(VirtualFree(reserved, 0, MEM_RELEASE));
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2) CheckMetadataMismatch(static_cast<unsigned>(argv[1][0] - '0'));
@@ -250,6 +288,7 @@ int main(int argc, char** argv) {
             CheckOpenHostWriteCollected();
             CheckSectionEndingAPageEarlyIsRejected();
             CheckSectionEndingLessThanAPageEarlyIsMapped();
+            CheckCoarseZeroMappings();
         }
     } catch (const std::exception& failure) {
         std::fprintf(stderr, "%s\n", failure.what());

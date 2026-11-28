@@ -2561,6 +2561,10 @@ void verifySharedPlans() {
     require(released.expired(), "the shared plan table kept a plan no source uses");
     const auto again = ShaderDiskCache::LoadSharedPlan(first, address);
     require(again != nullptr && samePlan(*again, expected), "a released shared plan did not load again");
+    auto damaged = ShaderDiskCache::EncodePlanEntry(first, *plan);
+    damaged.back() ^= std::byte{0x40};
+    require(WriteFileAtomically(ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(first), damaged), "cannot damage the shared plan entry");
+    require(ShaderDiskCache::LoadSharedPlan(first, address) == nullptr, "a corrupt shared plan entry loads");
 }
 
 void verifyPlanRoundTrip() {

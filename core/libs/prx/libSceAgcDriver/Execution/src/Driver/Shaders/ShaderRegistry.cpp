@@ -1901,7 +1901,9 @@ struct RegisteredPreparation {
 bool RegistrationPrepareWithinMemoryBudget();
 void LogRegistrationPrepareDeferred();
 
-std::unique_ptr<RegisteredPreparation> PlanRegistered(const ShaderSnapshot& snapshot, const VulkanDevice& device, const QueueState& state, bool registration, bool* deferred = nullptr) {
+// With validateOnly the plan checks the header and registers without decoding the program; lazy preparation
+// plans again, decoding it, when the shader is used.
+std::unique_ptr<RegisteredPreparation> PlanRegistered(const ShaderSnapshot& snapshot, const VulkanDevice& device, const QueueState& state, bool registration, bool* deferred = nullptr, bool validateOnly = false) {
     if (registration && std::getenv("APS5_LAZY_SHADER_PREPARE") == nullptr && !RegistrationPrepareWithinMemoryBudget()) {
         if (deferred != nullptr) *deferred = true;
         LogRegistrationPrepareDeferred();
@@ -1946,7 +1948,7 @@ std::unique_ptr<RegisteredPreparation> PlanRegistered(const ShaderSnapshot& snap
     ShaderRecompiler::RdnaProgram decoded;
     plan->registration = registration;
     try {
-        decoded = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code);
+        if (!validateOnly) decoded = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code);
     } catch (const ShaderRecompiler::UnsupportedInstructionError& error) {
         if (deferred == nullptr) throw;
         return defer(error.what());
@@ -1981,7 +1983,7 @@ std::unique_ptr<RegisteredPreparation> PlanRegistered(const ShaderSnapshot& snap
         const bool unroutedBarrier = routing == 0 && std::ranges::any_of(decoded.instructions, [](const auto& instruction) {
             return instruction.op == ShaderRecompiler::RdnaOpcode::SBarrier;
         });
-        if (registration && stage == Stage::Vertex && (((routing & 0x02002024u) == 0x2000u && ProgramUsesWorkgroup(snapshot, codeOffset)) || unroutedBarrier)) {
+        if (!validateOnly && registration && stage == Stage::Vertex && (((routing & 0x02002024u) == 0x2000u && ProgramUsesWorkgroup(snapshot, codeOffset)) || unroutedBarrier)) {
             if (unroutedBarrier && deferred != nullptr) return defer("its s_barrier depends on draw routing");
             return nullptr;
         }
@@ -2001,10 +2003,10 @@ std::unique_ptr<RegisteredPreparation> PlanRegistered(const ShaderSnapshot& snap
     if (stage != Stage::Compute && stage != Stage::Fragment && snapshot.type != 6) {
         vertex = Graphics::DecodeVertexStageInfo(snapshot.header, snapshot.headerAddress, plan->userData, nullptr, true, 8u - firstUser);
         const auto outputs = state.context.find(0x207u);
-        if (vertex && outputs != state.context.end()) vertex->paClVsOutCntl = PositionExportLayout(&snapshot, codeOffset, std::span(snapshot.code).subspan(codeOffset), outputs->second);
+        if (!validateOnly && vertex && outputs != state.context.end()) vertex->paClVsOutCntl = PositionExportLayout(&snapshot, codeOffset, std::span(snapshot.code).subspan(codeOffset), outputs->second);
     }
     plan->swappc = {vertex.has_value(), firstUser, userCount};
-    if (deferred != nullptr) {
+    if (deferred != nullptr && !validateOnly) {
         if (const auto counter = ShaderRecompiler::UnresolvableSwappcTarget(decoded, &plan->swappc)) {
             char reason[96];
             std::snprintf(reason, sizeof(reason), "its s_swappc_b64 at program counter 0x%x calls a computed target", *counter);
@@ -2828,6 +2830,10 @@ void Driver::ResolveGraphicsStagesAbi(std::span<const Shader* const> stages, std
         transaction.Commit();
         return;
     }
+    if (LazyShaderPreparation()) {
+        transaction.Commit();
+        return;
+    }
     auto prepared = PrepareGraphicsStages(decoded, localDevice->Target(), true);
     if (decoded.state.stages.path == Graphics::ShaderPath::Vertex) {
         for (const auto& stage : prepared) {
@@ -2964,7 +2970,7 @@ void Driver::ResolveShaderAbi(const Shader* shader, std::span<const ShaderRegist
         std::optional<std::string> invalid;
         std::unique_ptr<RegisteredPreparation> plan;
         try {
-            plan = PlanRegistered(*snapshot, *localDevice, state, false);
+            plan = PlanRegistered(*snapshot, *localDevice, state, false, nullptr, LazyShaderPreparation());
         } catch (const std::exception& error) {
             invalid = error.what();
         }
@@ -3341,7 +3347,7 @@ void Driver::RegisterShader(const Shader* shader) {
     registered.userConfig = snapshot.registeredState->userConfig.Expand();
     std::shared_ptr<RegisteredPreparation> preparation;
     if (LazyShaderPreparation()) {
-        static_cast<void>(PlanRegistered(snapshot, *localDevice, registered, true, &snapshot.prepared->deferred));
+        static_cast<void>(PlanRegistered(snapshot, *localDevice, registered, true, &snapshot.prepared->deferred, true));
         snapshot.prepared->deferred = true;
     } else if (AsyncRegistrationPrepare()) {
         preparation = PlanRegistered(snapshot, *localDevice, registered, true, &snapshot.prepared->deferred);
