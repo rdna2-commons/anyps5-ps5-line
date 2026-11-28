@@ -92,21 +92,21 @@ void Driver::AttachWindow(const PresentationWindow& window) {
     static const bool catchUp = std::getenv("APS5_CATCHUP_IMPORTS") != nullptr;
     if (!catchUp) return;
     std::weak_ptr<VulkanDevice> created = device.Load();
+    const auto minBytes = std::getenv("APS5_CATCHUP_MIN_MIB") != nullptr ? std::strtoull(std::getenv("APS5_CATCHUP_MIN_MIB"), nullptr, 10) << 20u : std::uint64_t{16} << 20u;
+    std::vector<std::weak_ptr<const GuestAllocations::Range>> mappedBeforeDevice;
+    {
+        const auto lease = GuestAllocations::GuestAllocationsAcquireRegistered_nid_postfix();
+        for (const auto& range : lease) {
+            if (range != nullptr && range->gpu && range->bytes >= minBytes) mappedBeforeDevice.push_back(range);
+        }
+    }
     try {
-        Libc::StartHostThread([created] {
-            const auto minBytes = std::getenv("APS5_CATCHUP_MIN_MIB") != nullptr ? std::strtoull(std::getenv("APS5_CATCHUP_MIN_MIB"), nullptr, 10) << 20u : std::uint64_t{16} << 20u;
+        Libc::StartHostThread([created, minBytes, pending = std::move(mappedBeforeDevice)] {
             static const bool afterPresent = std::getenv("APS5_CATCHUP_AT_ATTACH") == nullptr;
             for (int wait = 0; afterPresent && !catchUpPresented.load(std::memory_order_acquire) && wait < 2000; ++wait) std::this_thread::sleep_for(std::chrono::milliseconds(10));
             if (const char* delay = std::getenv("APS5_CATCHUP_DELAY_MS")) std::this_thread::sleep_for(std::chrono::milliseconds(std::strtoull(delay, nullptr, 10)));
             const auto started = std::chrono::steady_clock::now();
             const auto generation = std::numeric_limits<std::uint64_t>::max();
-            std::vector<std::weak_ptr<const GuestAllocations::Range>> pending;
-            {
-                const auto lease = GuestAllocations::GuestAllocationsAcquireRegistered_nid_postfix();
-                for (const auto& range : lease) {
-                    if (range != nullptr && range->gpu && range->bytes >= minBytes) pending.push_back(range);
-                }
-            }
             std::size_t accepted = 0;
             std::size_t declined = 0;
             std::uint64_t acceptedBytes = 0;
@@ -147,15 +147,33 @@ void Driver::AttachWindow(const PresentationWindow& window) {
                 std::vector<std::weak_ptr<const GuestAllocations::Range>> heads;
                 std::uint64_t pooledBytes = 0;
                 {
+                    static const std::uint64_t minRun = (std::getenv("APS5_CATCHUP_POOL_MIN_RUN_MIB") != nullptr ? std::strtoull(std::getenv("APS5_CATCHUP_POOL_MIN_RUN_MIB"), nullptr, 10) : 256ull) << 20u;
                     const auto lease = GuestAllocations::GuestAllocationsAcquireRegistered_nid_postfix();
-                    std::uint64_t covered = 0;
+                    std::vector<std::shared_ptr<const GuestAllocations::Range>> run;
+                    std::uint64_t runBytes = 0;
+                    const auto flush = [&] {
+                        if (runBytes >= minRun) {
+                            std::uint64_t covered = 0;
+                            for (const auto& range : run) {
+                                pooledBytes += range->bytes;
+                                if (range->address < covered) continue;
+                                heads.push_back(range);
+                                covered = range->address + chunk;
+                            }
+                        }
+                        run.clear();
+                        runBytes = 0;
+                    };
                     for (const auto& range : lease) {
-                        if (range == nullptr || !range->gpu || range->bytes >= minBytes) continue;
-                        pooledBytes += range->bytes;
-                        if (range->address < covered) continue;
-                        heads.push_back(range);
-                        covered = range->address + chunk;
+                        if (range == nullptr || !range->gpu || range->bytes >= minBytes) {
+                            flush();
+                            continue;
+                        }
+                        if (!run.empty() && run.back()->address + run.back()->bytes != range->address) flush();
+                        run.push_back(range);
+                        runBytes += range->bytes;
                     }
+                    flush();
                 }
                 ++passes;
                 static const int stablePasses = std::getenv("APS5_CATCHUP_POOL_STABLE") != nullptr ? std::atoi(std::getenv("APS5_CATCHUP_POOL_STABLE")) : 4;
