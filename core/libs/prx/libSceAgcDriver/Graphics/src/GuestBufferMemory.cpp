@@ -3888,10 +3888,17 @@ void appendBlocks(std::vector<RefreshBlock>& blocks, ImageMirror& mirror, std::u
 
 // Compares the gathered blocks (of one or many mirrors) and counts them.
 void bindHeapBlocks(std::span<const RefreshBlock> blocks) {
+    PerformanceTimer trace("Resources.BindHeapBlocks");
+#ifdef _WIN32
+    static const bool batch = std::getenv("APS5_BATCH_REFRESH_ZERO_SCAN") != nullptr;
+#else
+    constexpr bool batch = false;
+#endif
     std::vector<std::pair<ImageMirror*, GuestRuns>> wanted;
     for (const auto& block : blocks) {
         if (block.mirror->resident == nullptr || block.fill == SparseZero) continue;
-        if (block.mirror->resident->Block(block.address) == nullptr && GuestBytesZero(block.address, block.address + block.length)) continue;
+        const bool bound = block.mirror->resident->Block(block.address) != nullptr;
+        if (batch ? bound : (!bound && GuestBytesZero(block.address, block.address + block.length))) continue;
         if (wanted.empty() || wanted.back().first != block.mirror) {
             const auto found = std::find_if(wanted.begin(), wanted.end(), [&](const auto& entry) { return entry.first == block.mirror; });
             if (found == wanted.end()) wanted.emplace_back(block.mirror, GuestRuns{});
@@ -3901,22 +3908,42 @@ void bindHeapBlocks(std::span<const RefreshBlock> blocks) {
         if (!runs.empty() && runs.back().second == block.address) runs.back().second = block.address + block.length;
         else runs.emplace_back(block.address, block.address + block.length);
     }
+    trace.Mark("collect");
+    if (batch) {
+        for (auto& [mirror, runs] : wanted) {
+            std::sort(runs.begin(), runs.end());
+            std::size_t kept = 0;
+            for (const auto& run : runs) {
+                if (kept != 0 && run.first <= runs[kept - 1].second) runs[kept - 1].second = std::max(runs[kept - 1].second, run.second);
+                else runs[kept++] = run;
+            }
+            runs.resize(kept);
+            runs = GuestNonzeroBlocks(runs);
+        }
+    }
+    trace.Mark("zero_scan");
     for (auto& [mirror, runs] : wanted) {
-        std::sort(runs.begin(), runs.end());
+        if (runs.empty()) continue;
+        if (!batch) std::sort(runs.begin(), runs.end());
         growResident(*mirror, runs);
     }
+    trace.Mark("bind");
 }
 
 void compareBlocks(std::span<const RefreshBlock> blocks) {
     if (blocks.empty()) return;
+    PerformanceTimer trace("Resources.CompareBlocks");
     bindHeapBlocks(blocks);
+    trace.Mark("prepare");
     const auto copied = RefreshPool::Get().Run(blocks);
+    trace.Mark("copy_compare");
     for (const auto& block : blocks) {
         if (!block.unchanged && block.mirror->resident != nullptr && block.mirror->resident->Block(block.address) != nullptr) block.mirror->resident->MarkChanged(block.address, block.address + block.length);
     }
     auto& state = Mirrors();
     state.blocksCompared += blocks.size();
     state.blocksCopied += copied;
+    trace.Mark("mark_changed");
 }
 
 // Brings [address, address + bytes) of a writable mirror up to date with guest memory.
