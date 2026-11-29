@@ -4227,6 +4227,7 @@ std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::sh
         trace.Mark("find_nonzero_blocks");
         auto need = blockBytes(backed);
         reserveHeapBytes(selected.address, selected.bytes, need);
+        trace.Mark("reserve_mirror_budget");
         try {
             mirror->resident = ResidentBuffer::Create(context, mirror->base, mirror->bytes, backed);
         } catch (const std::runtime_error& error) {

@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #ifndef _WIN32
 #include "prx/libc/include/specifics/linux/HostMapping.hpp"
@@ -366,6 +367,7 @@ std::shared_ptr<ResidentBuffer> ResidentBuffer::Create(const Context& context, s
 }
 
 ResidentBuffer::ResidentBuffer(const Context& context, std::uint64_t base, std::uint64_t bytes, const GuestRuns& backed) : context(context) {
+    PerformanceTimer trace("Resources.ResidentMirrorCreate");
     origin = base / BlockSize * BlockSize;
     lead = base - origin;
     size = (lead + bytes + BlockSize - 1) / BlockSize * BlockSize;
@@ -381,6 +383,7 @@ ResidentBuffer::ResidentBuffer(const Context& context, std::uint64_t base, std::
             info.pQueueFamilyIndices = families.data();
         }
         if (const auto result = context.Function<PFN_vkCreateBuffer>("vkCreateBuffer")(context.device, &info, nullptr, &buffer); result != VK_SUCCESS) fail("vkCreateBuffer of a resident heap mirror", result);
+        trace.Mark("create_buffer");
         VkMemoryRequirements requirements{};
         context.Function<PFN_vkGetBufferMemoryRequirements>("vkGetBufferMemoryRequirements")(context.device, buffer, &requirements);
         if (requirements.alignment == 0 || requirements.alignment > BlockSize || BlockSize % requirements.alignment != 0) {
@@ -389,7 +392,9 @@ ResidentBuffer::ResidentBuffer(const Context& context, std::uint64_t base, std::
             throw std::runtime_error(text);
         }
         type = context.DeviceMemoryType(requirements.memoryTypeBits, SlabBytes, "a resident heap mirror slab");
+        trace.Mark("memory_requirements");
         memory = residentMemory(context, type);
+        trace.Mark("resident_memory");
         slots.resize(static_cast<std::size_t>(size / BlockSize));
         uploads.assign(slots.size(), 0);
         std::vector<bool> wanted(slots.size(), false);
@@ -413,10 +418,13 @@ ResidentBuffer::ResidentBuffer(const Context& context, std::uint64_t base, std::
             binds.push_back({index * BlockSize, (last - index) * BlockSize, memory->Zero(), 0, 0});
             index = last;
         }
+        trace.Mark("prepare_bindings");
         submit(binds);
+        trace.Mark("bind_sparse");
         const VkBufferDeviceAddressInfo addressInfo{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buffer};
         address = context.Function<PFN_vkGetBufferDeviceAddressKHR>("vkGetBufferDeviceAddressKHR")(context.device, &addressInfo);
         if (address == 0) fail("vkGetBufferDeviceAddressKHR of a resident heap mirror", VK_ERROR_UNKNOWN);
+        trace.Mark("device_address");
     } catch (...) {
         release();
         throw;
@@ -663,6 +671,7 @@ void ResidentBuffer::FlushChanged(const Context& context) {
 }
 
 void ResidentBuffer::submit(const std::vector<VkSparseMemoryBind>& binds) {
+    PerformanceTimer trace("Resources.ResidentMirrorBind");
     const bool ownQueue = context.sparseQueue != VK_NULL_HANDLE && context.sparseQueueMutex != nullptr;
     const VkSparseBufferMemoryBindInfo bufferBinds{buffer, static_cast<std::uint32_t>(binds.size()), binds.data()};
     VkBindSparseInfo bind{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
@@ -671,6 +680,7 @@ void ResidentBuffer::submit(const std::vector<VkSparseMemoryBind>& binds) {
     const VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkFence fence = VK_NULL_HANDLE;
     if (const auto result = context.Function<PFN_vkCreateFence>("vkCreateFence")(context.device, &fenceInfo, nullptr, &fence); result != VK_SUCCESS) fail("vkCreateFence of a resident heap mirror bind", result);
+    trace.Mark("create_fence");
     VkResult submitted = VK_SUCCESS;
     VkResult waited = VK_SUCCESS;
     {
@@ -678,8 +688,13 @@ void ResidentBuffer::submit(const std::vector<VkSparseMemoryBind>& binds) {
         std::unique_lock<GuestMemory::GpuMutexType> gpuLock;
         if (ownQueue) queueLock = std::unique_lock(*context.sparseQueueMutex);
         else gpuLock = std::unique_lock(GuestMemory::GpuMutex());
+        trace.Mark("queue_lock");
         submitted = context.Function<PFN_vkQueueBindSparse>("vkQueueBindSparse")(ownQueue ? context.sparseQueue : context.queue, 1, &bind, fence);
-        if (submitted == VK_SUCCESS) waited = context.Function<PFN_vkWaitForFences>("vkWaitForFences")(context.device, 1, &fence, VK_TRUE, UINT64_MAX);
+        trace.Mark("queue_bind_sparse");
+        if (submitted == VK_SUCCESS) {
+            waited = context.Function<PFN_vkWaitForFences>("vkWaitForFences")(context.device, 1, &fence, VK_TRUE, UINT64_MAX);
+            trace.Mark("wait_for_fence");
+        }
     }
     context.Function<PFN_vkDestroyFence>("vkDestroyFence")(context.device, fence, nullptr);
     if (submitted != VK_SUCCESS) fail("vkQueueBindSparse of a resident heap mirror", submitted);
