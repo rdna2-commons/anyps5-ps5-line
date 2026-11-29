@@ -529,9 +529,11 @@ struct AddressSpaceLimit {
 
 void LiveZeroBatchTests(AgcDriver::VulkanDevice& device) {
     using namespace AgcDriver::Graphics;
-    if (std::getenv("APS5_BATCH_LIVE_ZERO") == nullptr) return;
+    const bool mixed = std::getenv("APS5_BATCH_LIVE_MIXED") != nullptr;
+    if (!mixed && std::getenv("APS5_BATCH_LIVE_ZERO") == nullptr) return;
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     GuestHeap read(false, 16, 2 * Block);
+    if (mixed) for (std::size_t index = 0; index < Threads; index += 2) read.Store(index * ThreadStride, Pattern(index));
     const ImportBudget budget(1);
     std::uint64_t made = 0;
     {
@@ -548,20 +550,22 @@ void LiveZeroBatchTests(AgcDriver::VulkanDevice& device) {
         }
         ClearImageMirrors(context.device);
         const auto before = LiveZeroBatchBuffers();
+        const auto held = MirrorCounters().heapBytes;
         {
             GuestBufferMemory memory(context);
             memory.AcquireRegistered();
         }
         made = LiveZeroBatchBuffers() - before;
+        if (mixed) Require(MirrorCounters().heapBytes > held, "live mixed batch omitted backing accounting");
         Require(made >= 2, "live zero batch fixture did not exercise publication: " + std::to_string(made));
     }
     GuestHeap written(true);
     const OutputBlock output;
     Dispatch(device, read, written, output);
-    for (std::size_t index = 0; index < Threads; ++index) Require(output.Data()[index] == 0u, "live zero batch GPU read nonzero data");
+    for (std::size_t index = 0; index < Threads; ++index) Require(output.Data()[index] == (mixed && index % 2 == 0 ? Pattern(index) : 0u), "live zero batch GPU read nonzero data");
     read.Store(LateThread * ThreadStride, Pattern(LateThread));
     Dispatch(device, read, written, output);
-    for (std::size_t index = 0; index < Threads; ++index) Require(output.Data()[index] == (index == LateThread ? Pattern(LateThread) : 0u), "live zero batch lost later guest write or changed another range");
+    for (std::size_t index = 0; index < Threads; ++index) Require(output.Data()[index] == (index == LateThread || (mixed && index % 2 == 0) ? Pattern(index) : 0u), "live zero batch lost later guest write or changed another range");
     std::printf("resident live zero batch publication passed (%llu buffers)\n", static_cast<unsigned long long>(made));
 }
 
