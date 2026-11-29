@@ -5584,7 +5584,9 @@ bool ImportMappedRanges(const Context& context, const GuestAllocations::Mapped& 
     ensurePinWaiter();
     const bool withoutGpu = !GuestMemory::GpuMutex().HeldByThisThread();
     auto& state = Imports();
+    PerformanceTimer timing("Resources.MapImport");
     std::unique_lock lock(state.mutex);
+    timing.Mark("wait_import_mutex");
     if (!adoptDevice && (state.device != context.device || state.watchDevice != context.device)) return false;
     const bool adopting = state.device != context.device;
     GuestAllocations::Lease current;
@@ -5602,9 +5604,11 @@ bool ImportMappedRanges(const Context& context, const GuestAllocations::Mapped& 
         const auto why = [&](const char* reason) { if (traceMapImport) std::fprintf(stderr, "[map-import] 0x%llx+0x%zx: %s\n", static_cast<unsigned long long>(range->address), range->bytes, reason); };
         const auto acquire = [&] { return chunked ? GuestAllocations::GuestAllocationsAcquire_nid_postfix() : GuestAllocations::GuestAllocationsAcquireMapped_nid_no_patch(ranges); };
         if (current.empty()) current = acquire();
+        timing.Mark("acquire_lease");
         if (leasedRangeOwner(current, range->address) != range) { why("not the lease owner"); continue; }
         try {
             auto run = importRun(current, range->address, largest, effectiveBudget(context, state));
+            timing.Mark("plan_run");
             std::optional<MapImportGate::ImportHold> hold;
             if (withoutGpu) {
                 auto stripes = MapImportGate::StripesOf(run.base, run.base + run.bytes);
@@ -5614,13 +5618,16 @@ bool ImportMappedRanges(const Context& context, const GuestAllocations::Mapped& 
                     hold.reset();
                     hold.emplace(stripes);
                     MapImportGate::RunUnlockedHookForTest();
+                    timing.Mark("wait_map_gate");
                     lock.lock();
+                    timing.Mark("reacquire_import_mutex");
                     if (state.device != context.device || state.watchDevice != context.device) return false;
                     if (state.refreshedGeneration > generation) { why("refreshed while holding"); return true; }
                     current = acquire();
                     owned = leasedRangeOwner(current, range->address) == range;
                     if (!owned) break;
                     run = importRun(current, range->address, largest, effectiveBudget(context, state));
+                    timing.Mark("revalidate_run");
                     if (hold->Covers(run.base, run.base + run.bytes)) break;
                     MapImportGate::CountRetry();
                     stripes |= MapImportGate::StripesOf(run.base, run.base + run.bytes);
@@ -5637,7 +5644,9 @@ bool ImportMappedRanges(const Context& context, const GuestAllocations::Mapped& 
             }
             if (!state.importedAtMap.emplace(range->address, range->bytes).second && findImport(state, range->address, range->address + range->bytes) == nullptr) { why("tried at map before"); continue; }
             if (chunked && findImport(state, run.base, run.base + run.bytes) != nullptr) { why("covered"); continue; }
+            timing.Mark("check_coverage");
             const auto* made = importAllocation(context, state, range->address, current, ImportRequester::Map, 0, false, largest);
+            timing.Mark("import_allocation");
             why(made == nullptr ? "importAllocation refused" : "imported");
         } catch (const DmaBufImportFailure&) {
             throw;
