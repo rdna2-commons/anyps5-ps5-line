@@ -2211,15 +2211,12 @@ ResolvedImageTables ResourceMaterializer::ResolveImageTables(const ShaderInfo& i
             } else {
                 if (!index.has_value()) {
                     index = static_cast<std::uint32_t>(out.samplers.size());
-                    for (std::uint32_t variant = 0; variant < 2u; variant++) {
-                        const bool compare = variant == 1u;
-                        for (std::uint32_t point = 0; point < 2u; point++) {
-                            ImageTableSamplerElement element;
-                            std::copy_n(words.dwords.begin(), 4u, element.words.begin());
-                            element.compare = compare;
-                            element.point = point != 0u;
-                            out.samplers.push_back(element);
-                        }
+                    for (std::uint32_t variant = 0; variant < Abi::SamplerEntryElements; ++variant) {
+                        ImageTableSamplerElement element;
+                        std::copy_n(words.dwords.begin(), 4u, element.words.begin());
+                        element.compare = (variant & Abi::SamplerCompareBit) != 0u;
+                        element.point = (variant & Abi::SamplerPointBit) != 0u;
+                        out.samplers.push_back(element);
                     }
                     samplerIndex.Insert(hash, *index);
                 }

@@ -834,6 +834,7 @@ void RunBorderSwizzleTests(AgcDriver::VulkanDevice& device) {
     Require(!Faulted(cut), "image table border: an opaque-black S# selected with EXEC clear faulted:\n" + cut.log);
     Require(std::all_of(cut.words.begin(), cut.words.end(), [](std::uint32_t word) { return word == 0xdeadbeefu; }), "image table border: the EXEC-clear shader wrote output");
     for (const std::uint32_t border : {0u, 2u}) {
+        Keys = {};
         auto sampler = opaqueBlack;
         sampler[3] = border << 30u;
         const auto name = "image table border numeric class " + std::to_string(border);
@@ -850,20 +851,24 @@ void RunBorderSwizzleTests(AgcDriver::VulkanDevice& device) {
         Keys[0] = 1;
         Keys[1] = 0;
         requireFault(RunDirectCode(device, TableDirectSamplerCode, sampler, floatImage), "border color numeric class disagrees", name + " active integer T#");
-        SetRecord(0, PointClamp, floatImage);
-        SetRecord(1, sampler, floatImage);
-        for (const bool tableImage : {false, true}) {
-            const auto pair = name + (tableImage ? " table T#/table S#" : " direct T#/table S#");
-            Keys[0] = 0;
-            Keys[1] = 1;
-            const auto inactiveSampler = tableImage ? RunDirectCode(device, TableCode, PointClamp, floatImage) : RunDirectCode(device, TableSamplerCode, PointClamp, floatImage);
-            Require(Holds(inactiveSampler.samplerTable, sampler), pair + ": the inactive border S# was not included in the snapshot");
-            Require(!Faulted(inactiveSampler) && Group(inactiveSampler, 0) == Group(direct, 0), pair + ": an inactive rejected S# poisoned the active pair:\n" + inactiveSampler.log);
-            Keys[0] = 1;
-            Keys[1] = 0;
-            const auto activeSampler = tableImage ? RunDirectCode(device, TableCode, PointClamp, floatImage) : RunDirectCode(device, TableSamplerCode, PointClamp, floatImage);
-            requireFault(activeSampler, "sampler table entry with a border needs dynamic texture numeric-class pairing", pair);
+        const std::array images{floatImage, Image(UintTexels.data(), Format32UInt), Image(SintTexels.data(), Format32SInt)};
+        std::array<Outcome, images.size()> controls;
+        for (std::uint32_t record = 0; record < images.size(); ++record) {
+            SetRecord(record, sampler, images[record]);
+            Keys[record] = record;
+            controls[record] = RunDirect(device, sampler, images[record]);
+            Require(!Faulted(controls[record]), name + ": the direct border control faulted");
+            const auto activeSampler = RunDirectCode(device, TableSamplerCode, PointClamp, images[record]);
+            Require(Holds(activeSampler.samplerTable, sampler), name + ": the border S# was not included in the snapshot");
+            Require(!Faulted(activeSampler) && Group(activeSampler, 0) == Group(controls[record], 0), name + ": direct T#/table S# differs from the direct pair:\n" + activeSampler.log);
         }
+        const auto mixed = Run(device, TableCode, static_cast<std::uint32_t>(images.size()), Lanes, 64);
+        Require(!Faulted(mixed), name + ": the shared border S# faulted with mixed texture classes:\n" + mixed.log);
+        for (std::uint32_t record = 0; record < images.size(); ++record) {
+            Require(Group(mixed, record) == Group(controls[record], 0), name + ": table T#/table S# differs from the direct pair");
+        }
+        Keys[0] = 1;
+        Keys[1] = 0;
         const auto inactiveExec = Run(device, TableCutCode, 1, Lanes, 64);
         Require(Holds(inactiveExec.samplerTable, sampler), name + ": the EXEC-clear border S# was not included in the snapshot");
         Require(!Faulted(inactiveExec) && std::all_of(inactiveExec.words.begin(), inactiveExec.words.end(), [](std::uint32_t word) { return word == 0xdeadbeefu; }), name + ": the EXEC-clear border S# faulted or wrote output:\n" + inactiveExec.log);
