@@ -182,6 +182,16 @@ ResidentDevices& Devices() {
     return devices;
 }
 
+bool reserveAddressSpace(const Context& context, std::uint64_t size) {
+    auto& devices = Devices();
+    std::lock_guard lock(devices.mutex);
+    const auto limit = devices.limit != 0 ? std::min(devices.limit, context.limits.sparseAddressSpaceSize) : context.limits.sparseAddressSpaceSize;
+    auto& used = devices.addressSpace[context.device];
+    if (size > limit || used > limit - size) return false;
+    used += size;
+    return true;
+}
+
 std::shared_ptr<ResidentMemory> residentMemory(const Context& context, std::uint32_t type) {
     auto& devices = Devices();
     std::lock_guard lock(devices.mutex);
@@ -365,15 +375,7 @@ std::shared_ptr<ResidentBuffer> ResidentBuffer::Create(const Context& context, s
     if (!context.sparseBinding || !context.sparseResidencyBuffer || !context.sparseResidencyAliased) return nullptr;
     const auto first = base / BlockSize * BlockSize;
     const auto size = (base - first + bytes + BlockSize - 1) / BlockSize * BlockSize;
-    const auto reserve = [&] {
-        auto& devices = Devices();
-        std::lock_guard lock(devices.mutex);
-        const auto limit = devices.limit != 0 ? std::min(devices.limit, context.limits.sparseAddressSpaceSize) : context.limits.sparseAddressSpaceSize;
-        auto& used = devices.addressSpace[context.device];
-        if (size > limit || used > limit - size) return false;
-        used += size;
-        return true;
-    };
+    const auto reserve = [&] { return reserveAddressSpace(context, size); };
     const auto single = [&]() -> std::shared_ptr<ResidentBuffer> {
         if (!reserve()) return nullptr;
         return std::shared_ptr<ResidentBuffer>(new ResidentBuffer(context, base, bytes, backed));
@@ -417,13 +419,52 @@ std::shared_ptr<ResidentBuffer> ResidentBuffer::Create(const Context& context, s
     return result;
 }
 
+std::vector<std::shared_ptr<ResidentBuffer>> ResidentBuffer::CreateBatch(const Context& context, std::span<const CreationRequest> requests) {
+    std::vector<std::shared_ptr<ResidentBuffer>> result(requests.size());
+    if (!context.sparseBinding || !context.sparseResidencyBuffer || !context.sparseResidencyAliased) return result;
+    constexpr std::size_t Count = 16;
+    for (std::size_t first = 0; first < requests.size();) {
+        PerformanceTimer trace("Resources.ResidentMirrorRequestedBatch");
+        const auto count = std::min(Count, requests.size() - first);
+        std::array<std::vector<VkSparseMemoryBind>, Count> pending;
+        std::array<VkSparseBufferMemoryBindInfo, Count> binds{};
+        std::size_t boundBuffers = 0;
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto& request = requests[first + index];
+            if (request.bytes == 0 || request.bytes > UINT64_MAX - request.base || request.base + request.bytes > UINT64_MAX - (BlockSize - 1)) throw std::runtime_error("invalid resident batch range");
+            for (const auto& [begin, end] : request.backed) {
+                if (begin < request.base || begin > end || end > request.base + request.bytes) throw std::runtime_error("resident batch backing outside the requested range");
+            }
+            auto item = std::shared_ptr<ResidentBuffer>(new ResidentBuffer(context, request.base, request.bytes, request.backed, &pending[index], true));
+            if (item->buffer == VK_NULL_HANDLE) continue;
+            if (!pending[index].empty()) binds[boundBuffers++] = {item->buffer, static_cast<std::uint32_t>(pending[index].size()), pending[index].data()};
+            result[first + index] = std::move(item);
+        }
+        trace.Mark("prepare");
+        if (boundBuffers != 0) submitBatch(context, std::span(binds.data(), boundBuffers));
+        trace.Mark("bind");
+        for (std::size_t index = 0; index < count; ++index) {
+            if (auto& item = result[first + index]; item != nullptr) item->resolveAddress();
+        }
+        trace.Mark("address");
+        first += count;
+    }
+    return result;
+}
+
 ResidentBuffer::ResidentBuffer(const Context& context, std::uint64_t base, std::uint64_t bytes, const GuestRuns& backed) : ResidentBuffer(context, base, bytes, backed, nullptr) {}
 
-ResidentBuffer::ResidentBuffer(const Context& context, std::uint64_t base, std::uint64_t bytes, const GuestRuns& backed, std::vector<VkSparseMemoryBind>* deferred) : context(context) {
+ResidentBuffer::ResidentBuffer(const Context& context, std::uint64_t base, std::uint64_t bytes, const GuestRuns& backed, std::vector<VkSparseMemoryBind>* deferred) : ResidentBuffer(context, base, bytes, backed, deferred, false) {}
+
+ResidentBuffer::ResidentBuffer(const Context& context, std::uint64_t base, std::uint64_t bytes, const GuestRuns& backed, std::vector<VkSparseMemoryBind>* deferred, bool reserveHere) : context(context) {
     PerformanceTimer trace("Resources.ResidentMirrorCreate");
     origin = base / BlockSize * BlockSize;
     lead = base - origin;
     size = (lead + bytes + BlockSize - 1) / BlockSize * BlockSize;
+    if (reserveHere && !reserveAddressSpace(context, size)) {
+        size = 0;
+        return;
+    }
     try {
         VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         info.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;

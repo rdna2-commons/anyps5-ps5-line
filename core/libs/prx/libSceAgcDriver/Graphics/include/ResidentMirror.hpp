@@ -40,6 +40,12 @@ public:
 
     static std::shared_ptr<ResidentBuffer> Create(const Context& context, std::uint64_t base, std::uint64_t bytes, const GuestRuns& backed);
     static std::shared_ptr<ResidentBuffer> Create(const Context& context, std::uint64_t base, std::uint64_t bytes, const GuestRuns& backed, ZeroBatch* batch);
+    struct CreationRequest {
+        std::uint64_t base = 0;
+        std::uint64_t bytes = 0;
+        GuestRuns backed;
+    };
+    static std::vector<std::shared_ptr<ResidentBuffer>> CreateBatch(const Context& context, std::span<const CreationRequest> requests);
     ~ResidentBuffer();
     ResidentBuffer(const ResidentBuffer&) = delete;
     ResidentBuffer& operator=(const ResidentBuffer&) = delete;
@@ -68,6 +74,7 @@ private:
     };
     ResidentBuffer(const Context& context, std::uint64_t base, std::uint64_t bytes, const GuestRuns& backed);
     ResidentBuffer(const Context& context, std::uint64_t base, std::uint64_t bytes, const GuestRuns& backed, std::vector<VkSparseMemoryBind>* deferred);
+    ResidentBuffer(const Context& context, std::uint64_t base, std::uint64_t bytes, const GuestRuns& backed, std::vector<VkSparseMemoryBind>* deferred, bool reserveHere);
     static void submitBatch(const Context& context, std::span<const VkSparseBufferMemoryBindInfo> binds);
     void resolveAddress();
     std::size_t blockIndex(std::uint64_t guest) const;

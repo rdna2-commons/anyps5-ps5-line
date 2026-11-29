@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ResidentMirror.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -24,6 +25,7 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -483,6 +485,89 @@ struct AddressSpaceLimit {
     AddressSpaceLimit& operator=(const AddressSpaceLimit&) = delete;
 };
 
+void RequestedBatchTests(AgcDriver::VulkanDevice& device) {
+    using AgcDriver::Graphics::ResidentBuffer;
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto drain = [] {
+        if (auto* recorder = AgcDriver::Graphics::Recorder::Active(); recorder != nullptr) {
+            recorder->Sync();
+            recorder->FlushDeferredReleases();
+        }
+    };
+    drain();
+    std::vector<ResidentBuffer::CreationRequest> requests;
+    constexpr std::uint64_t base = 64 * Block;
+    for (std::uint64_t index = 0; index < 33; ++index) {
+        const auto begin = base + index * 4 * Block + 16;
+        const auto bytes = (1 + index % 3) * Block - 16;
+        ResidentBuffer::CreationRequest request{begin, bytes, {}};
+        if (index % 4 != 0) request.backed.emplace_back(begin, begin + 32);
+        requests.push_back(std::move(request));
+    }
+    using Clock = std::chrono::steady_clock;
+    std::vector<double> serialTimes, batchTimes;
+    for (std::size_t iteration = 0; iteration < 7; ++iteration) {
+        for (std::size_t arm = 0; arm < 2; ++arm) {
+            const bool batched = (iteration + arm) % 2 != 0;
+            const auto start = Clock::now();
+            std::vector<std::shared_ptr<ResidentBuffer>> buffers;
+            if (batched) buffers = ResidentBuffer::CreateBatch(context, requests);
+            else {
+                buffers.reserve(requests.size());
+                for (const auto& request : requests) buffers.push_back(ResidentBuffer::Create(context, request.base, request.bytes, request.backed));
+            }
+            const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            if (iteration != 0) (batched ? batchTimes : serialTimes).push_back(elapsed);
+            Require(buffers.size() == requests.size(), "requested batch changed result count");
+            for (std::size_t index = 0; index < buffers.size(); ++index) {
+                const auto& buffer = buffers[index];
+                const auto& request = requests[index];
+                Require(buffer != nullptr && buffer->DeviceAddress() != 0 && buffer->Origin() == request.base / Block * Block, "requested buffer was not ready");
+                Require(buffer->BoundBytes() == (request.backed.empty() ? 0 : Block), "requested buffer has wrong residency");
+                for (std::size_t other = 0; other < index; ++other) Require(buffer->DeviceAddress() != buffers[other]->DeviceAddress(), "requested batch aliased live addresses");
+                if (!request.backed.empty()) {
+                    std::array<std::byte, 32> pattern{};
+                    pattern.fill(static_cast<std::byte>(index + 1));
+                    buffer->Store(request.base, pattern);
+                    buffer->MarkChanged(request.base, request.base + pattern.size());
+                }
+            }
+            ResidentBuffer::FlushChanged(context);
+            drain();
+            for (std::size_t index = 0; index < buffers.size(); ++index) {
+                std::array<std::byte, 32> bytes{}, expected{};
+                if (!requests[index].backed.empty()) expected.fill(static_cast<std::byte>(index + 1));
+                buffers[index]->ReadDevice(requests[index].base, bytes);
+                Require(bytes == expected, "requested batch GPU readback lost or aliased data");
+                if (requests[index].bytes > Block) {
+                    buffers[index]->ReadDevice(requests[index].base + Block, bytes);
+                    Require(bytes == std::array<std::byte, 32>{}, "requested batch nonresident tail was not zero");
+                }
+            }
+        }
+    }
+    drain();
+    std::sort(serialTimes.begin(), serialTimes.end());
+    std::sort(batchTimes.begin(), batchTimes.end());
+    std::printf("requested batch 33 buffers: serial median %.3f ms, grouped median %.3f ms\n", (serialTimes[2] + serialTimes[3]) / 2, (batchTimes[2] + batchTimes[3]) / 2);
+    {
+        const AddressSpaceLimit limit(2 * Block);
+        std::array<ResidentBuffer::CreationRequest, 3> limited{{{base, Block, {}}, {base + Block, 2 * Block, {}}, {base + 3 * Block, Block, {{base + 3 * Block, base + 3 * Block + 32}}}}};
+        auto buffers = ResidentBuffer::CreateBatch(context, limited);
+        Require(buffers[0] != nullptr && buffers[1] == nullptr && buffers[2] != nullptr, "requested batch budget fallback changed order: " + std::to_string(buffers[0] != nullptr) + "/" + std::to_string(buffers[1] != nullptr) + "/" + std::to_string(buffers[2] != nullptr));
+        Require(ResidentBuffer::Create(context, base + 4 * Block, Block, {}) == nullptr, "requested batch exceeded address budget");
+        buffers.clear();
+        Require(ResidentBuffer::Create(context, base, 2 * Block, {}) != nullptr, "requested batch did not return reserved address space");
+        limited[1].backed = {{base, base + Block}};
+        bool rejected = false;
+        try { (void)ResidentBuffer::CreateBatch(context, limited); }
+        catch (const std::runtime_error&) { rejected = true; }
+        Require(rejected && ResidentBuffer::Create(context, base, 2 * Block, {}) != nullptr, "requested batch failed to roll back after rejected input");
+    }
+    std::puts("resident requested batch readback and budget passed");
+}
+
 void CopiedTests(AgcDriver::VulkanDevice& device) {
     const AddressSpaceLimit limit(1);
     GuestHeap read(false);
@@ -893,6 +978,7 @@ int main() {
         }
         if (sparse) {
             ZeroBatchTests(*device);
+            RequestedBatchTests(*device);
             ResidentTests(*device);
             StagingChunkTests(*device);
             ReusedAddressTests(*device);
