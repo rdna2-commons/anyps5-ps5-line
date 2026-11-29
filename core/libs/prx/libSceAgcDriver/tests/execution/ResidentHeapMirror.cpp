@@ -527,6 +527,44 @@ struct AddressSpaceLimit {
     AddressSpaceLimit& operator=(const AddressSpaceLimit&) = delete;
 };
 
+void LiveZeroBatchTests(AgcDriver::VulkanDevice& device) {
+    using namespace AgcDriver::Graphics;
+    if (std::getenv("APS5_BATCH_LIVE_ZERO") == nullptr) return;
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    GuestHeap read(false, 16, 2 * Block);
+    const ImportBudget budget(1);
+    std::uint64_t made = 0;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        if (auto* recorder = Recorder::Active(); recorder != nullptr) {
+            recorder->Sync();
+            recorder->FlushDeferredReleases();
+        }
+        ClearImageMirrors(context.device);
+        ClearHostImports(context.device);
+        {
+            GuestBufferMemory memory(context);
+            memory.AcquireRegistered();
+        }
+        ClearImageMirrors(context.device);
+        const auto before = LiveZeroBatchBuffers();
+        {
+            GuestBufferMemory memory(context);
+            memory.AcquireRegistered();
+        }
+        made = LiveZeroBatchBuffers() - before;
+        Require(made >= 2, "live zero batch fixture did not exercise publication: " + std::to_string(made));
+    }
+    GuestHeap written(true);
+    const OutputBlock output;
+    Dispatch(device, read, written, output);
+    for (std::size_t index = 0; index < Threads; ++index) Require(output.Data()[index] == 0u, "live zero batch GPU read nonzero data");
+    read.Store(LateThread * ThreadStride, Pattern(LateThread));
+    Dispatch(device, read, written, output);
+    for (std::size_t index = 0; index < Threads; ++index) Require(output.Data()[index] == (index == LateThread ? Pattern(LateThread) : 0u), "live zero batch lost later guest write or changed another range");
+    std::printf("resident live zero batch publication passed (%llu buffers)\n", static_cast<unsigned long long>(made));
+}
+
 void RequestedBatchTests(AgcDriver::VulkanDevice& device) {
     using AgcDriver::Graphics::ResidentBuffer;
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
@@ -1023,6 +1061,7 @@ int main() {
             ZeroBatchTests(*device);
             RequestedBatchTests(*device);
             ResidentTests(*device);
+            LiveZeroBatchTests(*device);
             StagingChunkTests(*device);
             ReusedAddressTests(*device);
             JoinedImportTests(*device);
