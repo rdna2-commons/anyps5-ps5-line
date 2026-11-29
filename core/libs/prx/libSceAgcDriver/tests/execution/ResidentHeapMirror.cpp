@@ -277,6 +277,48 @@ void CheckHeld(std::uint64_t before, std::uint64_t written, const std::string& s
     Require(held == written, "resident heap mirror: " + step + ": the heap mirrors of two " + std::to_string(HeapBytes >> 10u) + " KiB heaps hold " + std::to_string(held >> 10u) + " KiB of device memory; the guest and the GPU wrote " + std::to_string(written >> 10u) + " KiB of them");
 }
 
+void ZeroScanTests() {
+    using AgcDriver::Graphics::GuestBytesZero;
+    std::vector<unsigned char> storage(Block + 128);
+    constexpr std::array<std::size_t, 19> lengths{0, 1, 7, 8, 9, 31, 32, 33, 63, 64, 127, 128, 129, 255, 4095, 4096, 4097, Block - 1, Block};
+    for (std::size_t offset = 0; offset < 32; ++offset) {
+        for (const auto length : lengths) {
+            auto* begin = storage.data() + offset + 1;
+            const auto address = reinterpret_cast<std::uintptr_t>(begin);
+            begin[-1] = 1;
+            begin[length] = 1;
+            Require(GuestBytesZero(address, address + length), "zero scan included bytes outside its range");
+            if (length != 0) {
+                for (const auto position : {std::size_t{0}, length / 2, length - 1}) {
+                    begin[position] = 0x80;
+                    Require(!GuestBytesZero(address, address + length), "zero scan missed a nonzero byte");
+                    begin[position] = 0;
+                }
+            }
+            begin[-1] = 0;
+            begin[length] = 0;
+        }
+    }
+#ifdef _WIN32
+    constexpr std::size_t Page = 4096;
+    auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, 2 * Page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr, "zero scan guard page allocation failed");
+    DWORD previous = 0;
+    Require(VirtualProtect(pages + Page, Page, PAGE_NOACCESS, &previous) != 0, "zero scan guard page protect failed");
+    const auto end = reinterpret_cast<std::uintptr_t>(pages + Page);
+    for (std::size_t length = 0; length < 256; ++length) {
+        Require(GuestBytesZero(end - length, end), "zero scan at an inaccessible page boundary failed");
+        if (length != 0) {
+            pages[Page - 1] = 1;
+            Require(!GuestBytesZero(end - length, end), "zero scan missed the last readable byte");
+            pages[Page - 1] = 0;
+        }
+    }
+    VirtualFree(pages, 0, MEM_RELEASE);
+#endif
+    std::puts("resident zero scan boundaries passed");
+}
+
 void ZeroBatchTests(AgcDriver::VulkanDevice& device) {
     using AgcDriver::Graphics::ResidentBuffer;
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
@@ -976,6 +1018,7 @@ int main() {
             std::puts("skipped, the device has no sparse residency: the publish negative control needs resident heap mirrors");
             return VulkanTestSkipped;
         }
+        ZeroScanTests();
         if (sparse) {
             ZeroBatchTests(*device);
             RequestedBatchTests(*device);

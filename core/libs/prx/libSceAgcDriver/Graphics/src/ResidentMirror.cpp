@@ -26,6 +26,9 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
 
 namespace AgcDriver::Graphics {
 
@@ -208,9 +211,7 @@ struct Candidate {
     bool readable = true;
 };
 
-bool allZero(std::uint64_t begin, std::uint64_t end) {
-    const auto* at = reinterpret_cast<const unsigned char*>(begin);
-    const auto* stop = reinterpret_cast<const unsigned char*>(end);
+bool allZeroScalar(const unsigned char* at, const unsigned char* stop) {
     while (at < stop && reinterpret_cast<std::uintptr_t>(at) % sizeof(std::uint64_t) != 0) {
         if (*at++ != 0) return false;
     }
@@ -224,6 +225,37 @@ bool allZero(std::uint64_t begin, std::uint64_t end) {
         if (*at++ != 0) return false;
     }
     return true;
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2"))) bool allZeroAvx2(const unsigned char* at, const unsigned char* stop) {
+    while (stop - at >= 128) {
+        const auto a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(at));
+        const auto b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(at + 32));
+        const auto c = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(at + 64));
+        const auto d = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(at + 96));
+        const auto value = _mm256_or_si256(_mm256_or_si256(a, b), _mm256_or_si256(c, d));
+        if (!_mm256_testz_si256(value, value)) return false;
+        at += 128;
+    }
+    while (stop - at >= 32) {
+        const auto value = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(at));
+        if (!_mm256_testz_si256(value, value)) return false;
+        at += 32;
+    }
+    return allZeroScalar(at, stop);
+}
+#endif
+
+bool allZero(std::uint64_t begin, std::uint64_t end) {
+    if (begin >= end) return true;
+    const auto* at = reinterpret_cast<const unsigned char*>(begin);
+    const auto* stop = reinterpret_cast<const unsigned char*>(end);
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static const bool simd = std::getenv("APS5_SIMD_RESIDENT_ZERO_SCAN") != nullptr && __builtin_cpu_supports("avx2");
+    if (simd) return allZeroAvx2(at, stop);
+#endif
+    return allZeroScalar(at, stop);
 }
 
 #ifndef _WIN32
