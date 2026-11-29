@@ -817,14 +817,23 @@ void ResidentBuffer::submit(const std::vector<VkSparseMemoryBind>& binds) {
 
 void ResidentBuffer::submitBatch(const Context& context, std::span<const VkSparseBufferMemoryBindInfo> binds) {
     PerformanceTimer trace("Resources.ResidentMirrorBind");
+    const auto mark = [&](const char* stage) noexcept {
+        try { trace.Mark(stage); } catch (...) {}
+    };
     const bool ownQueue = context.sparseQueue != VK_NULL_HANDLE && context.sparseQueueMutex != nullptr;
     VkBindSparseInfo bind{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
     bind.bufferBindCount = static_cast<std::uint32_t>(binds.size());
     bind.pBufferBinds = binds.data();
     const VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    const auto createFence = context.Function<PFN_vkCreateFence>("vkCreateFence");
+    const auto destroyFence = context.Function<PFN_vkDestroyFence>("vkDestroyFence");
+    const auto queueBindSparse = context.Function<PFN_vkQueueBindSparse>("vkQueueBindSparse");
+    const auto waitForFences = context.Function<PFN_vkWaitForFences>("vkWaitForFences");
+    const auto queueWaitIdle = context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle");
+    const auto queue = ownQueue ? context.sparseQueue : context.queue;
     VkFence fence = VK_NULL_HANDLE;
-    if (const auto result = context.Function<PFN_vkCreateFence>("vkCreateFence")(context.device, &fenceInfo, nullptr, &fence); result != VK_SUCCESS) fail("vkCreateFence of a resident heap mirror bind", result);
-    trace.Mark("create_fence");
+    if (const auto result = createFence(context.device, &fenceInfo, nullptr, &fence); result != VK_SUCCESS) fail("vkCreateFence of a resident heap mirror bind", result);
+    mark("create_fence");
     VkResult submitted = VK_SUCCESS;
     VkResult waited = VK_SUCCESS;
     {
@@ -832,15 +841,24 @@ void ResidentBuffer::submitBatch(const Context& context, std::span<const VkSpars
         std::unique_lock<GuestMemory::GpuMutexType> gpuLock;
         if (ownQueue) queueLock = std::unique_lock(*context.sparseQueueMutex);
         else gpuLock = std::unique_lock(GuestMemory::GpuMutex());
-        trace.Mark("queue_lock");
-        submitted = context.Function<PFN_vkQueueBindSparse>("vkQueueBindSparse")(ownQueue ? context.sparseQueue : context.queue, 1, &bind, fence);
-        trace.Mark("queue_bind_sparse");
+        mark("queue_lock");
+        submitted = queueBindSparse(queue, 1, &bind, fence);
+        mark("queue_bind_sparse");
         if (submitted == VK_SUCCESS) {
-            waited = context.Function<PFN_vkWaitForFences>("vkWaitForFences")(context.device, 1, &fence, VK_TRUE, UINT64_MAX);
-            trace.Mark("wait_for_fence");
+            const auto firstWait = waitForFences(context.device, 1, &fence, VK_TRUE, UINT64_MAX);
+            mark("wait_for_fence");
+            waited = Detail::CompleteResidentBindWait(firstWait, [&] {
+                const auto idle = queueWaitIdle(queue);
+                std::fprintf(stderr, "[gpu] sparse bind fence wait failed: Vulkan result %d; queue idle result %d\n", static_cast<int>(firstWait), static_cast<int>(idle));
+                return idle;
+            });
+            if (waited != VK_SUCCESS && waited != VK_ERROR_DEVICE_LOST) {
+                std::fprintf(stderr, "[gpu] sparse bind completion could not be established; terminating without releasing pending memory\n");
+                std::terminate();
+            }
         }
     }
-    context.Function<PFN_vkDestroyFence>("vkDestroyFence")(context.device, fence, nullptr);
+    destroyFence(context.device, fence, nullptr);
     if (submitted != VK_SUCCESS) fail("vkQueueBindSparse of a resident heap mirror", submitted);
     if (waited != VK_SUCCESS) fail("vkWaitForFences of a resident heap mirror bind", waited);
 }

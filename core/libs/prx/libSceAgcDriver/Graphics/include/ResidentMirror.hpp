@@ -23,6 +23,16 @@ void SetResidentAddressSpaceLimit(std::uint64_t bytes);
 void SetHeapMirrorBudget(std::uint64_t bytes);
 std::shared_ptr<void> HoldHeapMirror(std::uint64_t address);
 
+namespace Detail {
+
+template<typename WaitIdle>
+VkResult CompleteResidentBindWait(VkResult waited, WaitIdle&& waitIdle) {
+    if (waited == VK_SUCCESS || waited == VK_ERROR_DEVICE_LOST) return waited;
+    return waitIdle();
+}
+
+}
+
 class ResidentBuffer : public std::enable_shared_from_this<ResidentBuffer> {
 public:
     static constexpr std::uint64_t BlockBytes = 65536;

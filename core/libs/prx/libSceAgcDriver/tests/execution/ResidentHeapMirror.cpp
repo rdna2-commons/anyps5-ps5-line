@@ -1081,7 +1081,15 @@ void ResidentFailureTests() {
             Require(matched, "resident failure lost its Vulkan result or did not return address reservation");
         }
     }
-    std::puts("resident fault propagation and address rollback passed without Vulkan");
+    for (const auto waited : {VK_SUCCESS, VK_ERROR_DEVICE_LOST, VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_TIMEOUT}) {
+        for (const auto idle : {VK_SUCCESS, VK_ERROR_DEVICE_LOST, VK_ERROR_OUT_OF_HOST_MEMORY}) {
+            unsigned calls = 0;
+            const auto completed = Detail::CompleteResidentBindWait(waited, [&] { ++calls; return idle; });
+            const bool known = waited == VK_SUCCESS || waited == VK_ERROR_DEVICE_LOST;
+            Require(calls == (known ? 0u : 1u) && completed == (known ? waited : idle), "resident bind completion recovery changed result or skipped queue drain");
+        }
+    }
+    std::puts("resident fault propagation, completion recovery and address rollback passed without Vulkan");
 }
 
 }
