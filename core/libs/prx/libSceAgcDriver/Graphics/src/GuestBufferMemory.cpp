@@ -6091,6 +6091,32 @@ void GuestBufferMemory::AcquireRegistered() {
         static const bool mixedBatch = std::getenv("APS5_BATCH_LIVE_MIXED") != nullptr;
         static const bool liveBatch = mixedBatch || std::getenv("APS5_BATCH_LIVE_ZERO") != nullptr;
         static const bool diagnoseBatch = std::getenv("APS5_PROFILE_LIVE_BATCH") != nullptr;
+        static const bool fullProbe = std::getenv("APS5_LIVE_BATCH_FULL_PROBE") != nullptr;
+        const bool canBatch = liveBatch && !batchZeros && importable && mirrorsEnabled() && context.sparseBinding && context.sparseResidencyBuffer && context.sparseResidencyAliased;
+        std::vector<std::size_t> liveStarts;
+        std::size_t liveCursor = 0;
+        if (canBatch && !fullProbe) {
+            PerformanceTimer trace("Resources.LiveBatchIndex");
+            auto& state = Imports();
+            std::lock_guard lock(state.mutex);
+            auto first = lease.begin();
+            auto previous = lease.size();
+            const auto limit = importMaxBytes.load(std::memory_order_relaxed);
+            const auto window = rangeImportWindow.load(std::memory_order_relaxed);
+            for (const auto& [key, refusal] : state.refusals) {
+                if (refusal.ranges.size() != 1) continue;
+                first = std::lower_bound(first, lease.end(), key.first, [](const auto& range, std::uint64_t address) { return range->address < address; });
+                if (first == lease.end()) break;
+                const auto& item = *first;
+                if (item->address != key.first || item->bytes != key.second || !item->HostReadable() || !item->gpu || !item->releasable || item->bytes == 0 || item->bytes > window || item->bytes > (32ull << 20u) || (limit != 0 && item->bytes > limit)) continue;
+                const auto& remembered = refusal.ranges.front();
+                if (remembered.owner_before(item) || item.owner_before(remembered)) continue;
+                const auto index = static_cast<std::size_t>(first - lease.begin());
+                if (previous != lease.size() && previous + 1 == index) liveStarts.push_back(previous);
+                previous = index;
+            }
+            trace.Mark("starts", liveStarts.size());
+        }
         struct BatchStats {
             bool enabled;
             std::uint64_t attempts = 0, unsettled = 0, stale = 0, noRefusal = 0, shortRun = 0, existing = 0, clear = 0, access = 0, unwatched = 0, nonzero = 0, budget = 0, allocation = 0, revalidate = 0, groups = 0, buffers = 0, backedBytes = 0;
@@ -6100,7 +6126,7 @@ void GuestBufferMemory::AcquireRegistered() {
             }
         } batchStats{diagnoseBatch};
         const auto tryLiveBatch = [&](std::size_t first) -> std::size_t {
-            if (!liveBatch || batchZeros || !importable || !mirrorsEnabled() || !context.sparseBinding || !context.sparseResidencyBuffer || !context.sparseResidencyAliased) return 0;
+            if (!canBatch || !mirrorsEnabled()) return 0;
             ++batchStats.attempts;
             constexpr std::size_t Count = 16;
             constexpr std::uint64_t MaxBytes = 32ull << 20u;
@@ -6264,7 +6290,12 @@ void GuestBufferMemory::AcquireRegistered() {
             return count;
         };
         for (std::size_t rangeIndex = 0; rangeIndex < lease.size(); ++rangeIndex) {
-            if (const auto count = tryLiveBatch(rangeIndex); count != 0) {
+            bool probe = canBatch && fullProbe;
+            if (canBatch && !fullProbe) {
+                while (liveCursor < liveStarts.size() && liveStarts[liveCursor] < rangeIndex) ++liveCursor;
+                probe = liveCursor < liveStarts.size() && liveStarts[liveCursor] == rangeIndex;
+            }
+            if (const auto count = probe ? tryLiveBatch(rangeIndex) : 0; count != 0) {
                 rangeIndex += count - 1;
                 lap(timing.mirrorsUs, at, "mirrors");
                 continue;
