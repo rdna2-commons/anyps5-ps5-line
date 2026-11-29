@@ -18,16 +18,31 @@ namespace {
 
 thread_local std::uint64_t imageMemoryReleasedBytes = 0;
 
-class MemoryAllocationError : public std::runtime_error {
+class MemoryAllocationError : public VulkanError {
 public:
-    MemoryAllocationError(VkResult result, const char* details) : std::runtime_error(std::string("AGC graphics: ") + details + ": Vulkan result " + std::to_string(result)), result(result) {}
-    VkResult result;
+    MemoryAllocationError(VkResult result, const char* details) : VulkanError(result, std::string("AGC graphics: ") + details) {}
 };
 
 // APS5_BUFFER_POOL_SHARED=1: one tier for every size, as before the split.
 bool sharedTiers() {
     static const bool shared = std::getenv("APS5_BUFFER_POOL_SHARED") != nullptr;
     return shared;
+}
+
+std::int64_t reclaimBackoffMs() {
+    static const auto delay = [] {
+        const char* value = std::getenv("APS5_RECLAIM_BACKOFF_MS");
+        if (value == nullptr) return std::int64_t{0};
+        char* end = nullptr;
+        const auto parsed = std::strtoll(value, &end, 10);
+        if (end == value || *end != '\0' || parsed <= 0) return std::int64_t{0};
+        return std::min<std::int64_t>(parsed, 1000);
+    }();
+    return delay;
+}
+
+std::int64_t reclaimNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 bool exactSizes() {
@@ -94,7 +109,14 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
         }
     }
     if (exhausted(result)) {
-        if (cacheReclaim != nullptr) released = cacheReclaim(ReclaimTarget(allocation.allocationSize), newImage);
+        if (cacheReclaim != nullptr) {
+            const auto delay = reclaimBackoffMs();
+            auto& retryAfter = reclaimRetryAfter[newImage ? 1u : 0u];
+            if (delay == 0 || reclaimed != 0 || reclaimNowMs() >= retryAfter.load(std::memory_order_relaxed)) {
+                released = cacheReclaim(ReclaimTarget(allocation.allocationSize), newImage);
+                if (delay != 0) retryAfter.store(released == 0 ? reclaimNowMs() + delay : 0, std::memory_order_relaxed);
+            }
+        }
         if (reuse && reuse(allocation.memoryTypeIndex)) return VK_NULL_HANDLE;
         if (released != 0) {
             reclaimed += trim();

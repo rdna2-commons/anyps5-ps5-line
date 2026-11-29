@@ -844,6 +844,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     }
 
     const auto rethrow = [&](const std::exception& error) {
+        Graphics::RethrowDeviceLost(error);
         if (fromAhead) {
             ++groupStats.deviceRejects;
             dispatch(queue, packet, submission, indirectArguments);

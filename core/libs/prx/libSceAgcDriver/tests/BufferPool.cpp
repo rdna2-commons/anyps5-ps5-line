@@ -848,6 +848,24 @@ void ReclaimSlabs() {
     Expect(mock.liveBytes == 0, "spare slab recovery leaked device memory");
 }
 
+void DeviceLostFallback() {
+    for (const auto result : {VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_DEVICE_LOST}) {
+        bool fallback = false;
+        bool fatal = false;
+        try {
+            try {
+                Check(result, "mock Vulkan call");
+            } catch (const std::exception& error) {
+                RethrowDeviceLost(error);
+                fallback = true;
+            }
+        } catch (const VulkanError& error) {
+            fatal = error.result == VK_ERROR_DEVICE_LOST;
+        }
+        Expect(fatal == (result == VK_ERROR_DEVICE_LOST) && fallback == !fatal, "device loss and recoverable pressure were not distinguished");
+    }
+}
+
 void AllocationFailure(VkResult initial, VkResult final, bool cached) {
     mock = MockDevice{};
     {
@@ -858,8 +876,10 @@ void AllocationFailure(VkResult initial, VkResult final, bool cached) {
         std::string failure;
         try {
             DeviceBuffer buffer(context, 4 * MiB, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        } catch (const std::exception& error) {
+        } catch (const VulkanError& error) {
             failure = error.what();
+            const bool retried = cached && (initial == VK_ERROR_OUT_OF_DEVICE_MEMORY || initial == VK_ERROR_OUT_OF_HOST_MEMORY);
+            Expect(error.result == (retried ? final : initial), "allocation failure lost its typed Vulkan result");
         }
         const bool reclaimed = cached && (initial == VK_ERROR_OUT_OF_DEVICE_MEMORY || initial == VK_ERROR_OUT_OF_HOST_MEMORY);
         Expect(mock.attempts == before + (reclaimed ? 2 : 1), "allocation retries were not bounded or a non-memory failure was retried");
@@ -898,6 +918,48 @@ VkDeviceSize mockCacheReclaim(VkDeviceSize bytes, bool newImage) {
     mockFreeMemory(VK_NULL_HANDLE, reclaimMock.external, nullptr);
     reclaimMock.external = VK_NULL_HANDLE;
     return reclaimMock.externalBytes;
+}
+
+void CacheReclaimBackoff() {
+    mock = MockDevice{};
+    reclaimMock = ReclaimMock{};
+    {
+        auto context = mockContext();
+        context.cacheReclaim = mockCacheReclaim;
+        BufferPool pool(context);
+        VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        allocation.allocationSize = 4 * MiB;
+        allocation.memoryTypeIndex = 0;
+        mock.limit = 2 * MiB;
+        const auto refuse = [&](bool newImage) {
+            reclaimMock.newImage = newImage;
+            try {
+                static_cast<void>(pool.AllocateMemory(allocation, "backoff test", std::nullopt, nullptr, newImage));
+                Expect(false, "a refused allocation unexpectedly succeeded");
+            } catch (const VulkanError& error) {
+                Expect(error.result == VK_ERROR_OUT_OF_DEVICE_MEMORY, "backoff changed the allocation error");
+            }
+        };
+        refuse(false);
+        for (int i = 0; i < 64; ++i) refuse(false);
+        Expect(reclaimMock.requests == 1, "empty reclaim was repeated during backoff");
+        refuse(true);
+        Expect(reclaimMock.requests == 2, "image creation did not get a separate reclaim attempt");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1050));
+        refuse(false);
+        Expect(reclaimMock.requests == 3, "reclaim did not resume after backoff");
+        mock.limit = 10 * MiB;
+        ExternalAllocation(8 * MiB);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1050));
+        reclaimMock.newImage = false;
+        const auto recovered = pool.AllocateMemory(allocation, "backoff recovery");
+        Expect(recovered != VK_NULL_HANDLE && reclaimMock.requests == 4, "reclaim could not recover after backoff");
+        mockFreeMemory(VK_NULL_HANDLE, recovered, nullptr);
+        mock.limit = 2 * MiB;
+        refuse(false);
+        Expect(reclaimMock.requests == 5, "successful reclaim did not clear backoff");
+    }
+    Expect(mock.liveBytes == 0, "backoff test leaked memory");
 }
 
 void CacheReclaimRecovery() {
@@ -1650,6 +1712,10 @@ void TableLookups() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--reclaim-backoff") {
+            CacheReclaimBackoff();
+            return failures == 0 ? 0 : 1;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--memory-accounting") {
             MemoryAccountingChecks();
             MemoryAccountingBufferReuse();
@@ -1709,6 +1775,7 @@ int main(int argc, char** argv) {
         }
         SlabAllocationRecovery();
         ReclaimSlabs();
+        DeviceLostFallback();
         AllocationFailure(VK_ERROR_DEVICE_LOST, VK_ERROR_DEVICE_LOST, true);
         AllocationFailure(VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_DEVICE_LOST, true);
         AllocationFailureReportsHeapBudgets();

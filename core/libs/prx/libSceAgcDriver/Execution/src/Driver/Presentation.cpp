@@ -102,6 +102,7 @@ void Driver::AttachWindow(const PresentationWindow& window) {
     }
     try {
         Libc::StartHostThread([created, minBytes, pending = std::move(mappedBeforeDevice)] {
+            PerformanceTrace::BindThread("catch-up import");
             static const bool afterPresent = std::getenv("APS5_CATCHUP_AT_ATTACH") == nullptr;
             for (int wait = 0; afterPresent && !catchUpPresented.load(std::memory_order_acquire) && wait < 2000; ++wait) std::this_thread::sleep_for(std::chrono::milliseconds(10));
             if (const char* delay = std::getenv("APS5_CATCHUP_DELAY_MS")) std::this_thread::sleep_for(std::chrono::milliseconds(std::strtoull(delay, nullptr, 10)));

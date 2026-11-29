@@ -333,6 +333,7 @@ struct MirrorStats {
     std::uint64_t rangeMirrors = 0;
 };
 MirrorStats MirrorCounters();
+std::uint64_t LiveZeroBatchBuffers();
 struct AddressStoreStats {
     std::uint64_t spanBytes = 0;
     std::uint64_t comparedBytes = 0;

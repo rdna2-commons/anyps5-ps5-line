@@ -7,7 +7,7 @@
 
 namespace ShaderRecompiler::ImageTableAbi {
 
-inline constexpr std::uint32_t Version = 4;
+inline constexpr std::uint32_t Version = 5;
 
 inline constexpr std::uint32_t HeaderVersion = 0;
 inline constexpr std::uint32_t HeaderElementBase = 1;
@@ -37,7 +37,11 @@ inline constexpr std::uint32_t ImageRecordWords = 3;
 inline constexpr std::uint32_t SamplerRecordFlags = 0;
 inline constexpr std::uint32_t SamplerRecordElement = 1;
 inline constexpr std::uint32_t SamplerRecordWords = 2;
-inline constexpr std::uint32_t SamplerEntryElements = 4;
+inline constexpr std::uint32_t SamplerPointBit = 1u;
+inline constexpr std::uint32_t SamplerCompareBit = 2u;
+inline constexpr std::uint32_t SamplerIntegerBorderBit = 4u;
+inline constexpr std::uint32_t SamplerEntryShift = 3u;
+inline constexpr std::uint32_t SamplerEntryElements = 1u << SamplerEntryShift;
 
 inline constexpr std::uint32_t NullCode = 0;
 inline constexpr std::uint32_t PoisonFlag = 0x80000000u;
@@ -56,7 +60,7 @@ inline constexpr std::uint32_t PointerRecordWords = 3;
 inline constexpr std::uint64_t UncapturedPointer = 0xffffffffffffffffull;
 inline constexpr std::uint32_t MaxModes = 256;
 inline constexpr std::uint32_t ImageElementBudget = 65536;
-inline constexpr std::uint32_t SamplerElementBudget = 1024;
+inline constexpr std::uint32_t SamplerElementBudget = 256u * SamplerEntryElements;
 
 enum class PoisonReason : std::uint32_t {
     OutsideSnapshot,

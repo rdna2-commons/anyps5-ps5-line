@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ResidentMirror.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -24,6 +25,7 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -275,6 +277,80 @@ void CheckHeld(std::uint64_t before, std::uint64_t written, const std::string& s
     Require(held == written, "resident heap mirror: " + step + ": the heap mirrors of two " + std::to_string(HeapBytes >> 10u) + " KiB heaps hold " + std::to_string(held >> 10u) + " KiB of device memory; the guest and the GPU wrote " + std::to_string(written >> 10u) + " KiB of them");
 }
 
+void ZeroScanTests() {
+    using AgcDriver::Graphics::GuestBytesZero;
+    std::vector<unsigned char> storage(Block + 128);
+    constexpr std::array<std::size_t, 19> lengths{0, 1, 7, 8, 9, 31, 32, 33, 63, 64, 127, 128, 129, 255, 4095, 4096, 4097, Block - 1, Block};
+    for (std::size_t offset = 0; offset < 32; ++offset) {
+        for (const auto length : lengths) {
+            auto* begin = storage.data() + offset + 1;
+            const auto address = reinterpret_cast<std::uintptr_t>(begin);
+            begin[-1] = 1;
+            begin[length] = 1;
+            Require(GuestBytesZero(address, address + length), "zero scan included bytes outside its range");
+            if (length != 0) {
+                for (const auto position : {std::size_t{0}, length / 2, length - 1}) {
+                    begin[position] = 0x80;
+                    Require(!GuestBytesZero(address, address + length), "zero scan missed a nonzero byte");
+                    begin[position] = 0;
+                }
+            }
+            begin[-1] = 0;
+            begin[length] = 0;
+        }
+    }
+#ifdef _WIN32
+    constexpr std::size_t Page = 4096;
+    auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, 2 * Page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr, "zero scan guard page allocation failed");
+    DWORD previous = 0;
+    Require(VirtualProtect(pages + Page, Page, PAGE_NOACCESS, &previous) != 0, "zero scan guard page protect failed");
+    const auto end = reinterpret_cast<std::uintptr_t>(pages + Page);
+    for (std::size_t length = 0; length < 256; ++length) {
+        Require(GuestBytesZero(end - length, end), "zero scan at an inaccessible page boundary failed");
+        if (length != 0) {
+            pages[Page - 1] = 1;
+            Require(!GuestBytesZero(end - length, end), "zero scan missed the last readable byte");
+            pages[Page - 1] = 0;
+        }
+    }
+    VirtualFree(pages, 0, MEM_RELEASE);
+#endif
+    std::puts("resident zero scan boundaries passed");
+}
+
+void ZeroBatchTests(AgcDriver::VulkanDevice& device) {
+    using AgcDriver::Graphics::ResidentBuffer;
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    ResidentBuffer::ZeroBatch batch;
+    std::vector<std::shared_ptr<ResidentBuffer>> buffers;
+    constexpr std::uint64_t base = 16 * Block;
+    for (std::uint64_t index = 0; index < 10; ++index) {
+        const auto origin = base + index * Block;
+        auto item = ResidentBuffer::Create(context, origin + 16, Block - 16, {}, &batch);
+        Require(item != nullptr && item->Origin() == origin && item->DeviceAddress() != 0 && item->BoundBytes() == 0, "zero batch did not adopt the requested range");
+        const bool strict = context.residencyNonResidentStrict && std::getenv("APS5_STRICT_SPARSE_ZERO") != nullptr;
+        if (index == 1) Require(batch.ReadyCount() == (strict ? 0u : 7u), "unexpected zero buffer preparation");
+        for (const auto& other : buffers) Require(other->Handle() != item->Handle() && other->DeviceAddress() != item->DeviceAddress(), "zero batch reused a live buffer");
+        buffers.push_back(std::move(item));
+    }
+    batch.Clear();
+    ResidentBuffer::FlushChanged(context);
+    std::array<std::byte, 16> bytes{};
+    std::array<std::byte, 16> pattern{};
+    pattern.fill(std::byte{0x5a});
+    buffers[1]->Bind({{base + Block, base + 2 * Block}});
+    buffers[1]->Store(base + Block + 16, pattern);
+    buffers[1]->MarkChanged(base + Block + 16, base + Block + 32);
+    ResidentBuffer::FlushChanged(context);
+    for (std::size_t index = 0; index < buffers.size(); ++index) {
+        buffers[index]->ReadDevice(base + index * Block + 16, bytes);
+        Require(bytes == (index == 1 ? pattern : std::array<std::byte, 16>{}), "zero batch readback or rebind isolation failed");
+    }
+    std::puts("resident zero batch readback passed");
+}
+
 void ResidentTests(AgcDriver::VulkanDevice& device) {
     GuestHeap read(false);
     GuestHeap written(true);
@@ -450,6 +526,131 @@ struct AddressSpaceLimit {
     AddressSpaceLimit(const AddressSpaceLimit&) = delete;
     AddressSpaceLimit& operator=(const AddressSpaceLimit&) = delete;
 };
+
+void LiveZeroBatchTests(AgcDriver::VulkanDevice& device) {
+    using namespace AgcDriver::Graphics;
+    const bool mixed = std::getenv("APS5_BATCH_LIVE_MIXED") != nullptr;
+    if (!mixed && std::getenv("APS5_BATCH_LIVE_ZERO") == nullptr) return;
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    GuestHeap read(false, 16, 2 * Block);
+    if (mixed) for (std::size_t index = 0; index < Threads; index += 2) read.Store(index * ThreadStride, Pattern(index));
+    const ImportBudget budget(1);
+    std::uint64_t made = 0;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        if (auto* recorder = Recorder::Active(); recorder != nullptr) {
+            recorder->Sync();
+            recorder->FlushDeferredReleases();
+        }
+        ClearImageMirrors(context.device);
+        ClearHostImports(context.device);
+        {
+            GuestBufferMemory memory(context);
+            memory.AcquireRegistered();
+        }
+        ClearImageMirrors(context.device);
+        const auto before = LiveZeroBatchBuffers();
+        const auto held = MirrorCounters().heapBytes;
+        {
+            GuestBufferMemory memory(context);
+            memory.AcquireRegistered();
+        }
+        made = LiveZeroBatchBuffers() - before;
+        if (mixed) Require(MirrorCounters().heapBytes > held, "live mixed batch omitted backing accounting");
+        Require(made >= 2, "live zero batch fixture did not exercise publication: " + std::to_string(made));
+    }
+    GuestHeap written(true);
+    const OutputBlock output;
+    Dispatch(device, read, written, output);
+    for (std::size_t index = 0; index < Threads; ++index) Require(output.Data()[index] == (mixed && index % 2 == 0 ? Pattern(index) : 0u), "live zero batch GPU read nonzero data");
+    read.Store(LateThread * ThreadStride, Pattern(LateThread));
+    Dispatch(device, read, written, output);
+    for (std::size_t index = 0; index < Threads; ++index) Require(output.Data()[index] == (index == LateThread || (mixed && index % 2 == 0) ? Pattern(index) : 0u), "live zero batch lost later guest write or changed another range");
+    std::printf("resident live zero batch publication passed (%llu buffers)\n", static_cast<unsigned long long>(made));
+}
+
+void RequestedBatchTests(AgcDriver::VulkanDevice& device) {
+    using AgcDriver::Graphics::ResidentBuffer;
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto drain = [] {
+        if (auto* recorder = AgcDriver::Graphics::Recorder::Active(); recorder != nullptr) {
+            recorder->Sync();
+            recorder->FlushDeferredReleases();
+        }
+    };
+    drain();
+    std::vector<ResidentBuffer::CreationRequest> requests;
+    constexpr std::uint64_t base = 64 * Block;
+    for (std::uint64_t index = 0; index < 33; ++index) {
+        const auto begin = base + index * 4 * Block + 16;
+        const auto bytes = (1 + index % 3) * Block - 16;
+        ResidentBuffer::CreationRequest request{begin, bytes, {}};
+        if (index % 4 != 0) request.backed.emplace_back(begin, begin + 32);
+        requests.push_back(std::move(request));
+    }
+    using Clock = std::chrono::steady_clock;
+    std::vector<double> serialTimes, batchTimes;
+    for (std::size_t iteration = 0; iteration < 7; ++iteration) {
+        for (std::size_t arm = 0; arm < 2; ++arm) {
+            const bool batched = (iteration + arm) % 2 != 0;
+            const auto start = Clock::now();
+            std::vector<std::shared_ptr<ResidentBuffer>> buffers;
+            if (batched) buffers = ResidentBuffer::CreateBatch(context, requests);
+            else {
+                buffers.reserve(requests.size());
+                for (const auto& request : requests) buffers.push_back(ResidentBuffer::Create(context, request.base, request.bytes, request.backed));
+            }
+            const auto elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            if (iteration != 0) (batched ? batchTimes : serialTimes).push_back(elapsed);
+            Require(buffers.size() == requests.size(), "requested batch changed result count");
+            for (std::size_t index = 0; index < buffers.size(); ++index) {
+                const auto& buffer = buffers[index];
+                const auto& request = requests[index];
+                Require(buffer != nullptr && buffer->DeviceAddress() != 0 && buffer->Origin() == request.base / Block * Block, "requested buffer was not ready");
+                Require(buffer->BoundBytes() == (request.backed.empty() ? 0 : Block), "requested buffer has wrong residency");
+                for (std::size_t other = 0; other < index; ++other) Require(buffer->DeviceAddress() != buffers[other]->DeviceAddress(), "requested batch aliased live addresses");
+                if (!request.backed.empty()) {
+                    std::array<std::byte, 32> pattern{};
+                    pattern.fill(static_cast<std::byte>(index + 1));
+                    buffer->Store(request.base, pattern);
+                    buffer->MarkChanged(request.base, request.base + pattern.size());
+                }
+            }
+            ResidentBuffer::FlushChanged(context);
+            drain();
+            for (std::size_t index = 0; index < buffers.size(); ++index) {
+                std::array<std::byte, 32> bytes{}, expected{};
+                if (!requests[index].backed.empty()) expected.fill(static_cast<std::byte>(index + 1));
+                buffers[index]->ReadDevice(requests[index].base, bytes);
+                Require(bytes == expected, "requested batch GPU readback lost or aliased data");
+                if (requests[index].bytes > Block) {
+                    buffers[index]->ReadDevice(requests[index].base + Block, bytes);
+                    Require(bytes == std::array<std::byte, 32>{}, "requested batch nonresident tail was not zero");
+                }
+            }
+        }
+    }
+    drain();
+    std::sort(serialTimes.begin(), serialTimes.end());
+    std::sort(batchTimes.begin(), batchTimes.end());
+    std::printf("requested batch 33 buffers: serial median %.3f ms, grouped median %.3f ms\n", (serialTimes[2] + serialTimes[3]) / 2, (batchTimes[2] + batchTimes[3]) / 2);
+    {
+        const AddressSpaceLimit limit(2 * Block);
+        std::array<ResidentBuffer::CreationRequest, 3> limited{{{base, Block, {}}, {base + Block, 2 * Block, {}}, {base + 3 * Block, Block, {{base + 3 * Block, base + 3 * Block + 32}}}}};
+        auto buffers = ResidentBuffer::CreateBatch(context, limited);
+        Require(buffers[0] != nullptr && buffers[1] == nullptr && buffers[2] != nullptr, "requested batch budget fallback changed order: " + std::to_string(buffers[0] != nullptr) + "/" + std::to_string(buffers[1] != nullptr) + "/" + std::to_string(buffers[2] != nullptr));
+        Require(ResidentBuffer::Create(context, base + 4 * Block, Block, {}) == nullptr, "requested batch exceeded address budget");
+        buffers.clear();
+        Require(ResidentBuffer::Create(context, base, 2 * Block, {}) != nullptr, "requested batch did not return reserved address space");
+        limited[1].backed = {{base, base + Block}};
+        bool rejected = false;
+        try { (void)ResidentBuffer::CreateBatch(context, limited); }
+        catch (const std::runtime_error&) { rejected = true; }
+        Require(rejected && ResidentBuffer::Create(context, base, 2 * Block, {}) != nullptr, "requested batch failed to roll back after rejected input");
+    }
+    std::puts("resident requested batch readback and budget passed");
+}
 
 void CopiedTests(AgcDriver::VulkanDevice& device) {
     const AddressSpaceLimit limit(1);
@@ -840,8 +1041,65 @@ void ReusedBuildPublishTests(AgcDriver::VulkanDevice& device) {
     Require(close(third, colour(1.0f)), name + "a reused build (build 2: it takes the cached address space and writes new texels) read colour " + std::to_string(third) + " from the heap mirror, expected " + std::to_string(colour(1.0f)) + "; the previous build's colour is " + std::to_string(colour(0.25f)));
 }
 
-int main() {
+namespace {
+
+VkResult injectedResidentFailure = VK_ERROR_DEVICE_LOST;
+
+VKAPI_ATTR VkResult VKAPI_CALL failResidentCreate(VkDevice, const VkBufferCreateInfo*, const VkAllocationCallbacks*, VkBuffer*) {
+    return injectedResidentFailure;
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL resolveResidentFailure(VkDevice, const char* name) {
+    if (std::strcmp(name, "vkCreateBuffer") == 0) return reinterpret_cast<PFN_vkVoidFunction>(failResidentCreate);
+    return nullptr;
+}
+
+void ResidentFailureTests() {
+    using namespace AgcDriver::Graphics;
+    Context context{};
+    context.deviceProc = resolveResidentFailure;
+    context.sparseBinding = context.sparseResidencyBuffer = context.sparseResidencyAliased = true;
+    context.limits.sparseAddressSpaceSize = ResidentBuffer::BlockBytes;
+    const auto request = ResidentBuffer::CreationRequest{0, ResidentBuffer::BlockBytes, {}};
+    for (const auto result : {VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_DEVICE_LOST, VK_ERROR_DEVICE_LOST}) {
+        injectedResidentFailure = result;
+        for (const bool batch : {false, true}) {
+            bool matched = false;
+            try {
+                if (batch) (void)ResidentBuffer::CreateBatch(context, std::span(&request, 1));
+                else (void)ResidentBuffer::Create(context, request.base, request.bytes, request.backed);
+            } catch (const VulkanError& error) {
+                matched = error.result == result;
+                bool rethrown = false;
+                try {
+                    RethrowDeviceLost(error);
+                } catch (const VulkanError& propagated) {
+                    rethrown = propagated.result == VK_ERROR_DEVICE_LOST;
+                }
+                Require(rethrown == (result == VK_ERROR_DEVICE_LOST), "device loss did not propagate through the mirror fallback guard");
+            }
+            Require(matched, "resident failure lost its Vulkan result or did not return address reservation");
+        }
+    }
+    for (const auto waited : {VK_SUCCESS, VK_ERROR_DEVICE_LOST, VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_TIMEOUT}) {
+        for (const auto idle : {VK_SUCCESS, VK_ERROR_DEVICE_LOST, VK_ERROR_OUT_OF_HOST_MEMORY}) {
+            unsigned calls = 0;
+            const auto completed = Detail::CompleteResidentBindWait(waited, [&] { ++calls; return idle; });
+            const bool known = waited == VK_SUCCESS || waited == VK_ERROR_DEVICE_LOST;
+            Require(calls == (known ? 0u : 1u) && completed == (known ? waited : idle), "resident bind completion recovery changed result or skipped queue drain");
+        }
+    }
+    std::puts("resident fault propagation, completion recovery and address rollback passed without Vulkan");
+}
+
+}
+
+int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::strcmp(argv[1], "--failure-propagation") == 0) {
+            ResidentFailureTests();
+            return 0;
+        }
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
 #ifdef _WIN32
@@ -859,8 +1117,12 @@ int main() {
             std::puts("skipped, the device has no sparse residency: the publish negative control needs resident heap mirrors");
             return VulkanTestSkipped;
         }
+        ZeroScanTests();
         if (sparse) {
+            ZeroBatchTests(*device);
+            RequestedBatchTests(*device);
             ResidentTests(*device);
+            LiveZeroBatchTests(*device);
             StagingChunkTests(*device);
             ReusedAddressTests(*device);
             JoinedImportTests(*device);

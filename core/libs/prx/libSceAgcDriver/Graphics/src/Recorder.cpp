@@ -1745,6 +1745,14 @@ CommandState& Recorder::GraphicsState() {
     return open->graphicsState;
 }
 
+bool Recorder::ClearMirrorRead(std::uint64_t address, std::size_t bytes) {
+    if (!GuestMemory::GpuMutex().HeldByThisThread() || GuestMemory::CurrentFlushHook() != &FlushForAccess) return false;
+    const auto* recorder = Active();
+    return recorder != nullptr && HookClearAccess() && HookSnapshotEnabled() && !HookFlushCpuBlocks()
+        && !(QueuedLabelsOnThread::Get() && QueuedLabelOverlaps(address, bytes))
+        && ClearAccess(address, bytes) && !recorder->GuestWritesPendingIn(address, bytes);
+}
+
 Recorder* Recorder::Active() {
     return activeRecorder;
 }

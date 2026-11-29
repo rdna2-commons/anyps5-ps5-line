@@ -3653,6 +3653,7 @@ void growResident(ImageMirror& mirror, const GuestRuns& runs) {
             }
             held = state.heapBytes;
         }
+        RethrowDeviceLost(error);
         throw std::runtime_error(heapMirrorError(mirror.base, mirror.reserved, held, error.what()));
     }
 }
@@ -3888,10 +3889,17 @@ void appendBlocks(std::vector<RefreshBlock>& blocks, ImageMirror& mirror, std::u
 
 // Compares the gathered blocks (of one or many mirrors) and counts them.
 void bindHeapBlocks(std::span<const RefreshBlock> blocks) {
+    PerformanceTimer trace("Resources.BindHeapBlocks");
+#ifdef _WIN32
+    static const bool batch = std::getenv("APS5_BATCH_REFRESH_ZERO_SCAN") != nullptr;
+#else
+    constexpr bool batch = false;
+#endif
     std::vector<std::pair<ImageMirror*, GuestRuns>> wanted;
     for (const auto& block : blocks) {
         if (block.mirror->resident == nullptr || block.fill == SparseZero) continue;
-        if (block.mirror->resident->Block(block.address) == nullptr && GuestBytesZero(block.address, block.address + block.length)) continue;
+        const bool bound = block.mirror->resident->Block(block.address) != nullptr;
+        if (batch ? bound : (!bound && GuestBytesZero(block.address, block.address + block.length))) continue;
         if (wanted.empty() || wanted.back().first != block.mirror) {
             const auto found = std::find_if(wanted.begin(), wanted.end(), [&](const auto& entry) { return entry.first == block.mirror; });
             if (found == wanted.end()) wanted.emplace_back(block.mirror, GuestRuns{});
@@ -3901,22 +3909,42 @@ void bindHeapBlocks(std::span<const RefreshBlock> blocks) {
         if (!runs.empty() && runs.back().second == block.address) runs.back().second = block.address + block.length;
         else runs.emplace_back(block.address, block.address + block.length);
     }
+    trace.Mark("collect");
+    if (batch) {
+        for (auto& [mirror, runs] : wanted) {
+            std::sort(runs.begin(), runs.end());
+            std::size_t kept = 0;
+            for (const auto& run : runs) {
+                if (kept != 0 && run.first <= runs[kept - 1].second) runs[kept - 1].second = std::max(runs[kept - 1].second, run.second);
+                else runs[kept++] = run;
+            }
+            runs.resize(kept);
+            runs = GuestNonzeroBlocks(runs);
+        }
+    }
+    trace.Mark("zero_scan");
     for (auto& [mirror, runs] : wanted) {
-        std::sort(runs.begin(), runs.end());
+        if (runs.empty()) continue;
+        if (!batch) std::sort(runs.begin(), runs.end());
         growResident(*mirror, runs);
     }
+    trace.Mark("bind");
 }
 
 void compareBlocks(std::span<const RefreshBlock> blocks) {
     if (blocks.empty()) return;
+    PerformanceTimer trace("Resources.CompareBlocks");
     bindHeapBlocks(blocks);
+    trace.Mark("prepare");
     const auto copied = RefreshPool::Get().Run(blocks);
+    trace.Mark("copy_compare");
     for (const auto& block : blocks) {
         if (!block.unchanged && block.mirror->resident != nullptr && block.mirror->resident->Block(block.address) != nullptr) block.mirror->resident->MarkChanged(block.address, block.address + block.length);
     }
     auto& state = Mirrors();
     state.blocksCompared += blocks.size();
     state.blocksCopied += copied;
+    trace.Mark("mark_changed");
 }
 
 // Brings [address, address + bytes) of a writable mirror up to date with guest memory.
@@ -4147,7 +4175,7 @@ const char* heapCopyReason(bool overBudget, bool watched) {
 // The mirror for a leased image range: the existing one, or a new one when none exists or the
 // registered Range object changed (a protection change). Null when the range cannot be mirrored. An
 // existing writable mirror's blocks are appended to `blocks` for the caller's one compare of every
-std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::shared_ptr<const GuestAllocations::Range>& range, std::vector<RefreshBlock>& blocks, bool heap, std::uint64_t begin = 0, std::uint64_t bytes = 0, bool joinedHeap = false) {
+std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::shared_ptr<const GuestAllocations::Range>& range, std::vector<RefreshBlock>& blocks, bool heap, std::uint64_t begin = 0, std::uint64_t bytes = 0, bool joinedHeap = false, ResidentBuffer::ZeroBatch* zeroBatch = nullptr) {
     PerformanceTimer trace("Resources.AcquireMirror");
     auto selected = *range;
     if (bytes != 0) {
@@ -4227,8 +4255,9 @@ std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::sh
         trace.Mark("find_nonzero_blocks");
         auto need = blockBytes(backed);
         reserveHeapBytes(selected.address, selected.bytes, need);
+        trace.Mark("reserve_mirror_budget");
         try {
-            mirror->resident = ResidentBuffer::Create(context, mirror->base, mirror->bytes, backed);
+            mirror->resident = ResidentBuffer::Create(context, mirror->base, mirror->bytes, backed, zeroBatch);
         } catch (const std::runtime_error& error) {
             std::uint64_t held = 0;
             {
@@ -4236,6 +4265,7 @@ std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::sh
                 state.heapBytes -= need;
                 held = state.heapBytes;
             }
+            RethrowDeviceLost(error);
             throw std::runtime_error(heapMirrorError(selected.address, selected.bytes, held, error.what()));
         }
         if (mirror->resident == nullptr) {
@@ -4282,8 +4312,10 @@ std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::sh
                 state.heapBytes -= mirror->accounted;
                 held = state.heapBytes;
             }
+            RethrowDeviceLost(error);
             throw std::runtime_error(heapMirrorError(selected.address, selected.bytes, held, error.what()));
         }
+        RethrowDeviceLost(error);
         std::fprintf(stderr, "[gpu] image mirror of 0x%llx+0x%llx failed: %s; falling back to copies\n", static_cast<unsigned long long>(selected.address), static_cast<unsigned long long>(selected.bytes), error.what());
         std::lock_guard lock(state.mutex);
         state.failed.insert(selected.address);
@@ -5583,7 +5615,9 @@ bool ImportMappedRanges(const Context& context, const GuestAllocations::Mapped& 
     ensurePinWaiter();
     const bool withoutGpu = !GuestMemory::GpuMutex().HeldByThisThread();
     auto& state = Imports();
+    PerformanceTimer timing("Resources.MapImport");
     std::unique_lock lock(state.mutex);
+    timing.Mark("wait_import_mutex");
     if (!adoptDevice && (state.device != context.device || state.watchDevice != context.device)) return false;
     const bool adopting = state.device != context.device;
     GuestAllocations::Lease current;
@@ -5601,9 +5635,11 @@ bool ImportMappedRanges(const Context& context, const GuestAllocations::Mapped& 
         const auto why = [&](const char* reason) { if (traceMapImport) std::fprintf(stderr, "[map-import] 0x%llx+0x%zx: %s\n", static_cast<unsigned long long>(range->address), range->bytes, reason); };
         const auto acquire = [&] { return chunked ? GuestAllocations::GuestAllocationsAcquire_nid_postfix() : GuestAllocations::GuestAllocationsAcquireMapped_nid_no_patch(ranges); };
         if (current.empty()) current = acquire();
+        timing.Mark("acquire_lease");
         if (leasedRangeOwner(current, range->address) != range) { why("not the lease owner"); continue; }
         try {
             auto run = importRun(current, range->address, largest, effectiveBudget(context, state));
+            timing.Mark("plan_run");
             std::optional<MapImportGate::ImportHold> hold;
             if (withoutGpu) {
                 auto stripes = MapImportGate::StripesOf(run.base, run.base + run.bytes);
@@ -5613,13 +5649,16 @@ bool ImportMappedRanges(const Context& context, const GuestAllocations::Mapped& 
                     hold.reset();
                     hold.emplace(stripes);
                     MapImportGate::RunUnlockedHookForTest();
+                    timing.Mark("wait_map_gate");
                     lock.lock();
+                    timing.Mark("reacquire_import_mutex");
                     if (state.device != context.device || state.watchDevice != context.device) return false;
                     if (state.refreshedGeneration > generation) { why("refreshed while holding"); return true; }
                     current = acquire();
                     owned = leasedRangeOwner(current, range->address) == range;
                     if (!owned) break;
                     run = importRun(current, range->address, largest, effectiveBudget(context, state));
+                    timing.Mark("revalidate_run");
                     if (hold->Covers(run.base, run.base + run.bytes)) break;
                     MapImportGate::CountRetry();
                     stripes |= MapImportGate::StripesOf(run.base, run.base + run.bytes);
@@ -5636,7 +5675,9 @@ bool ImportMappedRanges(const Context& context, const GuestAllocations::Mapped& 
             }
             if (!state.importedAtMap.emplace(range->address, range->bytes).second && findImport(state, range->address, range->address + range->bytes) == nullptr) { why("tried at map before"); continue; }
             if (chunked && findImport(state, run.base, run.base + run.bytes) != nullptr) { why("covered"); continue; }
+            timing.Mark("check_coverage");
             const auto* made = importAllocation(context, state, range->address, current, ImportRequester::Map, 0, false, largest);
+            timing.Mark("import_allocation");
             why(made == nullptr ? "importAllocation refused" : "imported");
         } catch (const DmaBufImportFailure&) {
             throw;
@@ -5854,6 +5895,14 @@ void stampSpaceUse(HostImports& state, const GuestBufferMemory::AddressSpace& sp
 
 }
 
+namespace {
+std::atomic<std::uint64_t> liveZeroBatchBuffers{0};
+}
+
+std::uint64_t LiveZeroBatchBuffers() {
+    return liveZeroBatchBuffers.load(std::memory_order_relaxed);
+}
+
 void GuestBufferMemory::AcquireRegistered() {
     PerformanceTimer trace("Resources.AddressSpace");
     struct BuildingScope {
@@ -6036,7 +6085,222 @@ void GuestBufferMemory::AcquireRegistered() {
         std::uint64_t coveredBegin = 0;
         std::uint64_t coveredEnd = 0;
         std::uint64_t copiedBytes = 0;
-        for (const auto& range : lease) {
+        static const bool batchZeros = std::getenv("APS5_BATCH_RESIDENT_ZERO") != nullptr;
+        ResidentBuffer::ZeroBatch zeroBatch;
+        auto* batch = batchZeros ? &zeroBatch : nullptr;
+        static const bool mixedBatch = std::getenv("APS5_BATCH_LIVE_MIXED") != nullptr;
+        static const bool liveBatch = mixedBatch || std::getenv("APS5_BATCH_LIVE_ZERO") != nullptr;
+        static const bool diagnoseBatch = std::getenv("APS5_PROFILE_LIVE_BATCH") != nullptr;
+        static const bool fullProbe = std::getenv("APS5_LIVE_BATCH_FULL_PROBE") != nullptr;
+        const bool canBatch = liveBatch && !batchZeros && importable && mirrorsEnabled() && context.sparseBinding && context.sparseResidencyBuffer && context.sparseResidencyAliased;
+        std::vector<std::size_t> liveStarts;
+        std::size_t liveCursor = 0;
+        if (canBatch && !fullProbe) {
+            PerformanceTimer trace("Resources.LiveBatchIndex");
+            auto& state = Imports();
+            std::lock_guard lock(state.mutex);
+            auto first = lease.begin();
+            auto previous = lease.size();
+            const auto limit = importMaxBytes.load(std::memory_order_relaxed);
+            const auto window = rangeImportWindow.load(std::memory_order_relaxed);
+            for (const auto& [key, refusal] : state.refusals) {
+                if (refusal.ranges.size() != 1) continue;
+                first = std::lower_bound(first, lease.end(), key.first, [](const auto& range, std::uint64_t address) { return range->address < address; });
+                if (first == lease.end()) break;
+                const auto& item = *first;
+                if (item->address != key.first || item->bytes != key.second || !item->HostReadable() || !item->gpu || !item->releasable || item->bytes == 0 || item->bytes > window || item->bytes > (32ull << 20u) || (limit != 0 && item->bytes > limit)) continue;
+                const auto& remembered = refusal.ranges.front();
+                if (remembered.owner_before(item) || item.owner_before(remembered)) continue;
+                const auto index = static_cast<std::size_t>(first - lease.begin());
+                if (previous != lease.size() && previous + 1 == index) liveStarts.push_back(previous);
+                previous = index;
+            }
+            trace.Mark("starts", liveStarts.size());
+        }
+        struct BatchStats {
+            bool enabled;
+            std::uint64_t attempts = 0, unsettled = 0, stale = 0, noRefusal = 0, shortRun = 0, existing = 0, clear = 0, access = 0, unwatched = 0, nonzero = 0, budget = 0, allocation = 0, revalidate = 0, groups = 0, buffers = 0, backedBytes = 0;
+            ~BatchStats() {
+                if (enabled && attempts != 0) std::fprintf(stderr, "[live-batch] attempts=%llu unsettled=%llu stale=%llu no_refusal=%llu short_run=%llu existing=%llu clear=%llu access=%llu unwatched=%llu nonzero=%llu budget=%llu allocation=%llu revalidate=%llu groups=%llu buffers=%llu backed_bytes=%llu\n",
+                    static_cast<unsigned long long>(attempts), static_cast<unsigned long long>(unsettled), static_cast<unsigned long long>(stale), static_cast<unsigned long long>(noRefusal), static_cast<unsigned long long>(shortRun), static_cast<unsigned long long>(existing), static_cast<unsigned long long>(clear), static_cast<unsigned long long>(access), static_cast<unsigned long long>(unwatched), static_cast<unsigned long long>(nonzero), static_cast<unsigned long long>(budget), static_cast<unsigned long long>(allocation), static_cast<unsigned long long>(revalidate), static_cast<unsigned long long>(groups), static_cast<unsigned long long>(buffers), static_cast<unsigned long long>(backedBytes));
+            }
+        } batchStats{diagnoseBatch};
+        const auto tryLiveBatch = [&](std::size_t first) -> std::size_t {
+            if (!canBatch || !mirrorsEnabled()) return 0;
+            ++batchStats.attempts;
+            constexpr std::size_t Count = 16;
+            constexpr std::uint64_t MaxBytes = 32ull << 20u;
+            const auto limit = importMaxBytes.load(std::memory_order_relaxed);
+            const auto window = rangeImportWindow.load(std::memory_order_relaxed);
+            auto& imports = Imports();
+            auto& mirrors = Mirrors();
+            const auto refused = [&](std::size_t index, std::uint64_t budget) {
+                const auto& item = lease[index];
+                if (!item->HostReadable() || !item->gpu || !item->releasable || item->bytes == 0 || item->bytes > window || item->bytes > MaxBytes || (limit != 0 && item->bytes > limit) || WasEvicted(item->address)) return false;
+                if (covering != nullptr && item->address >= coveredBegin && item->address + item->bytes <= coveredEnd) return false;
+                return stillRefused(imports, rememberedRun(imports.refusals, lease, index, index), budget) && peekImport(imports, item->address, item->address + 1) == nullptr;
+            };
+            const auto stableImports = [&] {
+#ifdef _WIN32
+                if (!imports.pendingSettles.empty()) return false;
+#endif
+                return !importsStale(context, imports);
+            };
+            std::size_t count = 0;
+            std::uint64_t total = 0;
+            {
+                std::lock_guard lock(imports.mutex);
+#ifdef _WIN32
+                if (!imports.pendingSettles.empty()) { ++batchStats.unsettled; return 0; }
+#endif
+                if (importsStale(context, imports)) { ++batchStats.stale; return 0; }
+                if (rememberedRun(imports.refusals, lease, first, first) == nullptr) { ++batchStats.noRefusal; return 0; }
+                const auto budget = effectiveBudget(context, imports);
+                while (count < Count && first + count < lease.size() && refused(first + count, budget)) {
+                    const auto bytes = lease[first + count]->bytes;
+                    if (bytes > MaxBytes - total) break;
+                    total += bytes;
+                    ++count;
+                }
+            }
+            if (count < 2) { ++batchStats.shortRun; return 0; }
+            PerformanceTimer trace(mixedBatch ? "Resources.LiveMixedBatch" : "Resources.LiveZeroBatch");
+            const auto freeMirror = [&](const GuestAllocations::Range& item) {
+                if (mirrors.failed.contains(item.address)) return false;
+                const auto next = mirrors.entries.lower_bound(item.address);
+                if (next != mirrors.entries.end() && next->first < item.address + item.bytes) return false;
+                if (next != mirrors.entries.begin()) {
+                    const auto& previous = std::prev(next)->second;
+                    if (previous->base + previous->reserved > item.address) return false;
+                }
+                return true;
+            };
+            const auto stableMirrors = [&] {
+                return (mirrors.device == context.device || (mirrors.device == VK_NULL_HANDLE && mirrors.entries.empty())) && mirrors.heapBytes <= heapMirrorBudget();
+            };
+            {
+                std::lock_guard lock(mirrors.mutex);
+                if (!stableMirrors()) return 0;
+                for (std::size_t index = 0; index < count; ++index) {
+                    if (!freeMirror(*lease[first + index])) {
+                        count = index;
+                        break;
+                    }
+                }
+            }
+            if (count < 2) { ++batchStats.existing; return 0; }
+            std::map<std::uint64_t, std::shared_ptr<ImageMirror>> prepared;
+            std::vector<ResidentBuffer::CreationRequest> requests;
+            requests.reserve(count);
+            const auto watch = GuestMemory::UnwatchSerial();
+            std::uint64_t need = 0;
+            for (std::size_t index = 0; index < count; ++index) {
+                const auto& item = lease[first + index];
+                if (!Recorder::ClearMirrorRead(item->address, item->bytes)) { ++batchStats.clear; break; }
+                if (!GuestMemory::Accessible(reinterpret_cast<const void*>(item->address), item->bytes)) { ++batchStats.access; break; }
+                const auto generation = GuestMemory::CollectWrites(item->address, item->bytes);
+                if (generation == 0) { ++batchStats.unwatched; break; }
+                auto backed = GuestNonzeroBlocks({{item->address, item->address + item->bytes}});
+                if (!mixedBatch && !backed.empty()) { ++batchStats.nonzero; break; }
+                const auto bytes = blockBytes(backed);
+                if (bytes > MaxBytes - need) { ++batchStats.budget; break; }
+                need += bytes;
+                validate(item->address, item->bytes);
+                auto mirror = std::make_shared<ImageMirror>();
+                mirror->base = item->address;
+                mirror->bytes = mirror->reserved = item->bytes;
+                mirror->writable = item->HostWritable();
+                mirror->heap = true;
+                mirror->range = item;
+                mirror->watchedSerial.store(watch, std::memory_order_relaxed);
+                constexpr auto Block = ResidentBuffer::BlockBytes;
+                mirror->generations.assign(static_cast<std::size_t>((item->address + item->bytes + Block - 1) / Block - item->address / Block), generation);
+                mirror->accounted = bytes;
+                requests.push_back({item->address, item->bytes, std::move(backed)});
+                prepared.emplace(item->address, std::move(mirror));
+            }
+            count = requests.size();
+            if (count < 2 || GuestMemory::UnwatchSerial() != watch) return 0;
+            {
+                std::lock_guard lock(mirrors.mutex);
+                if (!stableMirrors() || need > heapMirrorBudget() - mirrors.heapBytes) { ++batchStats.budget; return 0; }
+            }
+            trace.Mark("prepare");
+            auto buffers = ResidentBuffer::CreateBatch(context, requests);
+            if (std::any_of(buffers.begin(), buffers.end(), [](const auto& buffer) { return buffer == nullptr; })) { ++batchStats.allocation; return 0; }
+            trace.Mark("create");
+            for (std::size_t index = 0; index < count; ++index) {
+                const auto& item = lease[first + index];
+                if (!Recorder::ClearMirrorRead(item->address, item->bytes)) return 0;
+                auto& mirror = *prepared.at(item->address);
+                mirror.resident = std::move(buffers[index]);
+                const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::MirrorRefresh);
+                for (const auto& [firstByte, lastByte] : requests[index].backed) {
+                    for (auto atByte = firstByte; atByte < lastByte;) {
+                        const auto next = std::min(lastByte, (atByte / ResidentBuffer::BlockBytes + 1) * ResidentBuffer::BlockBytes);
+                        GuestMemory::Read(atByte, std::span<std::byte>(mirror.resident->Block(atByte), static_cast<std::size_t>(next - atByte)));
+                        atByte = next;
+                    }
+                    mirror.resident->MarkChanged(firstByte / ResidentBuffer::BlockBytes * ResidentBuffer::BlockBytes, (lastByte + ResidentBuffer::BlockBytes - 1) / ResidentBuffer::BlockBytes * ResidentBuffer::BlockBytes);
+                }
+            }
+            if (GuestMemory::UnwatchSerial() != watch) return 0;
+            trace.Mark("copy");
+            for (std::size_t index = 0; index < count; ++index) {
+                const auto& item = lease[first + index];
+                if (!Recorder::ClearMirrorRead(item->address, item->bytes)) { ++batchStats.revalidate; return 0; }
+            }
+            regions.reserve(regions.size() + count);
+            {
+                std::scoped_lock lock(imports.mutex, mirrors.mutex);
+                if (!stableImports() || !stableMirrors() || need > heapMirrorBudget() - mirrors.heapBytes || GuestMemory::UnwatchSerial() != watch) { ++batchStats.revalidate; return 0; }
+                const auto budget = effectiveBudget(context, imports);
+                for (std::size_t index = 0; index < count; ++index) {
+                    if (!refused(first + index, budget) || !freeMirror(*lease[first + index])) return 0;
+                }
+                if (mirrors.device == VK_NULL_HANDLE) {
+                    mirrors.device = context.device;
+                    ++mirrors.version;
+                }
+                auto& counts = imports.counts[static_cast<std::size_t>(ImportRequester::Build)];
+                for (const auto& [base, mirror] : prepared) {
+                    ++counts.refused;
+                    counts.refusedBytes += mirror->bytes;
+                    ++counts.remembered;
+                    ++imports.budgetRefusals;
+                    ++mirrors.refreshes;
+                    ++mirrors.rebuilds;
+                    mirror->serial = (1ull << 63u) | ++mirrors.serials;
+                    mirror->listed = true;
+                    Region region{base, base + mirror->bytes, mirror->writable, {}, nullptr};
+                    region.mirror = mirror;
+                    regions.push_back(std::move(region));
+                    ++mirrors.version;
+                }
+                mirrors.heapBytes += need;
+                mirrors.entries.merge(prepared);
+            }
+            covering = nullptr;
+            mirrored = true;
+            liveZeroBatchBuffers.fetch_add(count, std::memory_order_relaxed);
+            ++batchStats.groups;
+            batchStats.buffers += count;
+            batchStats.backedBytes += need;
+            trace.Mark("publish", count);
+            return count;
+        };
+        for (std::size_t rangeIndex = 0; rangeIndex < lease.size(); ++rangeIndex) {
+            bool probe = canBatch && fullProbe;
+            if (canBatch && !fullProbe) {
+                while (liveCursor < liveStarts.size() && liveStarts[liveCursor] < rangeIndex) ++liveCursor;
+                probe = liveCursor < liveStarts.size() && liveStarts[liveCursor] == rangeIndex;
+            }
+            if (const auto count = probe ? tryLiveBatch(rangeIndex) : 0; count != 0) {
+                rangeIndex += count - 1;
+                lap(timing.mirrorsUs, at, "mirrors");
+                continue;
+            }
+            const auto& range = lease[rangeIndex];
             if (!range->HostReadable() || !range->gpu) continue;
             validate(range->address, range->bytes);
             Region region{range->address, range->address + range->bytes, range->HostWritable(), {}, nullptr};
@@ -6078,7 +6342,7 @@ void GuestBufferMemory::AcquireRegistered() {
                         part.hostBacked = true;
                         part.direct = piece.entry;
                     } else {
-                        part.mirror = acquireMirror(context, range, blocks, true, piece.begin, piece.end - piece.begin);
+                        part.mirror = acquireMirror(context, range, blocks, true, piece.begin, piece.end - piece.begin, false, batch);
                         lap(timing.mirrorsUs, at, "mirrors");
                         Require(part.mirror != nullptr, "a partial heap import has no mirror for its remaining bytes");
                         mirrored = true;
@@ -6100,7 +6364,7 @@ void GuestBufferMemory::AcquireRegistered() {
                 continue;
             }
             if (mirrorsEnabled() && !WasEvicted(range->address)) {
-                region.mirror = acquireMirror(context, range, blocks, range->releasable);
+                region.mirror = acquireMirror(context, range, blocks, range->releasable, 0, 0, false, batch);
                 lap(timing.mirrorsUs, at, "mirrors");
                 if (region.mirror != nullptr) {
                     mirrored = true;
@@ -6149,6 +6413,7 @@ void GuestBufferMemory::AcquireRegistered() {
             const char* reason = !mirrorsEnabled() ? "mirrors disabled by APS5_NO_LEASE_MIRROR" : copied.sparse ? "unreadable pages" : !range->releasable ? "image mirror refused" : nullptr;
             copies.push_back({copied.begin, copied.end, committed, reason, reason == nullptr, overBudget});
         }
+        zeroBatch.Clear();
         releaseImportedMirrors(context, imported);
         for (const auto& region : regions) {
             if (region.mirror != nullptr && region.mirror->heap && !region.mirror->sparse) heaps.push_back(region.mirror.get());
@@ -6960,6 +7225,7 @@ std::shared_ptr<Buffer> stagingBuffer(const Context& context, std::size_t bytes,
         Copies().stagingRefused.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
     } catch (const std::exception& error) {
+        RethrowDeviceLost(error);
         static std::atomic<int> reported{0};
         if (reported.fetch_add(1, std::memory_order_relaxed) < 4) std::fprintf(stderr, "[buffers] staging shadow of %zu bytes refused: %s\n", bytes, error.what());
         Copies().stagingRefused.fetch_add(1, std::memory_order_relaxed);

@@ -72,9 +72,20 @@ inline void ReportDeviceLost() {
     if (DeviceLostHook() && !reported.exchange(true)) DeviceLostHook()();
 }
 
+class VulkanError : public std::runtime_error {
+public:
+    VulkanError(VkResult result, const std::string& details) : std::runtime_error(details + ": Vulkan result " + std::to_string(result)), result(result) {}
+    VkResult result;
+};
+
+inline void RethrowDeviceLost(const std::exception& error) {
+    const auto* vulkan = dynamic_cast<const VulkanError*>(&error);
+    if (vulkan != nullptr && vulkan->result == VK_ERROR_DEVICE_LOST) throw;
+}
+
 inline void Check(VkResult result, const char* operation) {
     if (result == VK_ERROR_DEVICE_LOST) ReportDeviceLost();
-    if (result != VK_SUCCESS) throw std::runtime_error(std::string("AGC graphics: ") + operation + ": Vulkan result " + std::to_string(result));
+    if (result != VK_SUCCESS) throw VulkanError(result, std::string("AGC graphics: ") + operation);
 }
 
 inline VkShaderModule CreateShaderModule(PFN_vkCreateShaderModule create, VkDevice device, bool graphicsPipelineLibrary, const std::uint32_t* code, std::size_t bytes, const char* operation) {
@@ -239,6 +250,7 @@ struct Context {
     bool sparseResidencyBuffer = false;
     bool sparseResidencyAliased = false;
     bool sparseResidencyImage2D = false;
+    bool residencyNonResidentStrict = false;
     PFN_vkGetPhysicalDeviceSparseImageFormatProperties sparseImageFormatProperties = nullptr;
     std::uint32_t queueFamily = 0;
     std::uint32_t sparseFamily = VK_QUEUE_FAMILY_IGNORED;
