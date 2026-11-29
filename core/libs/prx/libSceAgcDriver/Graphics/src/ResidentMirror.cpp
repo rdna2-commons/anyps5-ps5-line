@@ -47,9 +47,8 @@ bool strictZero(const Context& context) {
 constexpr VkAccessFlags TransferredAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
 
 [[noreturn]] void fail(const char* step, VkResult result) {
-    char text[160];
-    std::snprintf(text, sizeof(text), "%s failed (%d)", step, static_cast<int>(result));
-    throw std::runtime_error(text);
+    if (result == VK_ERROR_DEVICE_LOST) ReportDeviceLost();
+    throw VulkanError(result, step);
 }
 
 struct TransientBuffer {
@@ -613,23 +612,24 @@ std::uint64_t ResidentBuffer::UnboundBytes(const GuestRuns& runs) const {
 void ResidentBuffer::Bind(const GuestRuns& runs) {
     std::vector<VkSparseMemoryBind> binds;
     std::vector<std::size_t> made;
-    for (const auto& [first, last] : runs) {
-        if (first >= last) continue;
-        for (auto index = blockIndex(first); index <= blockIndex(last - 1); ++index) {
-            if (slots[index].host != nullptr) continue;
-            auto [slab, at] = memory->Take();
-            slots[index] = {slab, at, slab->host.get() + at * BlockSize};
-            std::memset(slots[index].host, 0, static_cast<std::size_t>(BlockSize));
-            binds.push_back({index * BlockSize, BlockSize, slab->memory, at * BlockSize, 0});
-            made.push_back(index);
-        }
-    }
-    if (binds.empty()) return;
-    if (auto* recorder = Recorder::Active(); recorder != nullptr) recorder->Sync();
     try {
+        for (const auto& [first, last] : runs) {
+            if (first >= last) continue;
+            for (auto index = blockIndex(first); index <= blockIndex(last - 1); ++index) {
+                if (slots[index].host != nullptr) continue;
+                made.push_back(index);
+                auto [slab, at] = memory->Take();
+                slots[index] = {slab, at, slab->host.get() + at * BlockSize};
+                std::memset(slots[index].host, 0, static_cast<std::size_t>(BlockSize));
+                binds.push_back({index * BlockSize, BlockSize, slab->memory, at * BlockSize, 0});
+            }
+        }
+        if (binds.empty()) return;
+        if (auto* recorder = Recorder::Active(); recorder != nullptr) recorder->Sync();
         submit(binds);
     } catch (...) {
         for (const auto index : made) {
+            if (slots[index].host == nullptr) continue;
             memory->Put(static_cast<ResidentMemory::Slab*>(slots[index].slab), slots[index].index);
             slots[index] = {};
         }

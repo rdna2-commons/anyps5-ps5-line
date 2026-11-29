@@ -1041,8 +1041,57 @@ void ReusedBuildPublishTests(AgcDriver::VulkanDevice& device) {
     Require(close(third, colour(1.0f)), name + "a reused build (build 2: it takes the cached address space and writes new texels) read colour " + std::to_string(third) + " from the heap mirror, expected " + std::to_string(colour(1.0f)) + "; the previous build's colour is " + std::to_string(colour(0.25f)));
 }
 
-int main() {
+namespace {
+
+VkResult injectedResidentFailure = VK_ERROR_DEVICE_LOST;
+
+VKAPI_ATTR VkResult VKAPI_CALL failResidentCreate(VkDevice, const VkBufferCreateInfo*, const VkAllocationCallbacks*, VkBuffer*) {
+    return injectedResidentFailure;
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL resolveResidentFailure(VkDevice, const char* name) {
+    if (std::strcmp(name, "vkCreateBuffer") == 0) return reinterpret_cast<PFN_vkVoidFunction>(failResidentCreate);
+    return nullptr;
+}
+
+void ResidentFailureTests() {
+    using namespace AgcDriver::Graphics;
+    Context context{};
+    context.deviceProc = resolveResidentFailure;
+    context.sparseBinding = context.sparseResidencyBuffer = context.sparseResidencyAliased = true;
+    context.limits.sparseAddressSpaceSize = ResidentBuffer::BlockBytes;
+    const auto request = ResidentBuffer::CreationRequest{0, ResidentBuffer::BlockBytes, {}};
+    for (const auto result : {VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_DEVICE_LOST, VK_ERROR_DEVICE_LOST}) {
+        injectedResidentFailure = result;
+        for (const bool batch : {false, true}) {
+            bool matched = false;
+            try {
+                if (batch) (void)ResidentBuffer::CreateBatch(context, std::span(&request, 1));
+                else (void)ResidentBuffer::Create(context, request.base, request.bytes, request.backed);
+            } catch (const VulkanError& error) {
+                matched = error.result == result;
+                bool rethrown = false;
+                try {
+                    RethrowDeviceLost(error);
+                } catch (const VulkanError& propagated) {
+                    rethrown = propagated.result == VK_ERROR_DEVICE_LOST;
+                }
+                Require(rethrown == (result == VK_ERROR_DEVICE_LOST), "device loss did not propagate through the mirror fallback guard");
+            }
+            Require(matched, "resident failure lost its Vulkan result or did not return address reservation");
+        }
+    }
+    std::puts("resident fault propagation and address rollback passed without Vulkan");
+}
+
+}
+
+int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::strcmp(argv[1], "--failure-propagation") == 0) {
+            ResidentFailureTests();
+            return 0;
+        }
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
 #ifdef _WIN32

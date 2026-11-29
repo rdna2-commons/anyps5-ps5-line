@@ -3653,6 +3653,7 @@ void growResident(ImageMirror& mirror, const GuestRuns& runs) {
             }
             held = state.heapBytes;
         }
+        RethrowDeviceLost(error);
         throw std::runtime_error(heapMirrorError(mirror.base, mirror.reserved, held, error.what()));
     }
 }
@@ -4264,6 +4265,7 @@ std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::sh
                 state.heapBytes -= need;
                 held = state.heapBytes;
             }
+            RethrowDeviceLost(error);
             throw std::runtime_error(heapMirrorError(selected.address, selected.bytes, held, error.what()));
         }
         if (mirror->resident == nullptr) {
@@ -4310,8 +4312,10 @@ std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::sh
                 state.heapBytes -= mirror->accounted;
                 held = state.heapBytes;
             }
+            RethrowDeviceLost(error);
             throw std::runtime_error(heapMirrorError(selected.address, selected.bytes, held, error.what()));
         }
+        RethrowDeviceLost(error);
         std::fprintf(stderr, "[gpu] image mirror of 0x%llx+0x%llx failed: %s; falling back to copies\n", static_cast<unsigned long long>(selected.address), static_cast<unsigned long long>(selected.bytes), error.what());
         std::lock_guard lock(state.mutex);
         state.failed.insert(selected.address);
