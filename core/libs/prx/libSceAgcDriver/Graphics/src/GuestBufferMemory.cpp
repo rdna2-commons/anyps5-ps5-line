@@ -4147,7 +4147,7 @@ const char* heapCopyReason(bool overBudget, bool watched) {
 // The mirror for a leased image range: the existing one, or a new one when none exists or the
 // registered Range object changed (a protection change). Null when the range cannot be mirrored. An
 // existing writable mirror's blocks are appended to `blocks` for the caller's one compare of every
-std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::shared_ptr<const GuestAllocations::Range>& range, std::vector<RefreshBlock>& blocks, bool heap, std::uint64_t begin = 0, std::uint64_t bytes = 0, bool joinedHeap = false) {
+std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::shared_ptr<const GuestAllocations::Range>& range, std::vector<RefreshBlock>& blocks, bool heap, std::uint64_t begin = 0, std::uint64_t bytes = 0, bool joinedHeap = false, ResidentBuffer::ZeroBatch* zeroBatch = nullptr) {
     PerformanceTimer trace("Resources.AcquireMirror");
     auto selected = *range;
     if (bytes != 0) {
@@ -4229,7 +4229,7 @@ std::shared_ptr<ImageMirror> acquireMirror(const Context& context, const std::sh
         reserveHeapBytes(selected.address, selected.bytes, need);
         trace.Mark("reserve_mirror_budget");
         try {
-            mirror->resident = ResidentBuffer::Create(context, mirror->base, mirror->bytes, backed);
+            mirror->resident = ResidentBuffer::Create(context, mirror->base, mirror->bytes, backed, zeroBatch);
         } catch (const std::runtime_error& error) {
             std::uint64_t held = 0;
             {
@@ -6046,6 +6046,9 @@ void GuestBufferMemory::AcquireRegistered() {
         std::uint64_t coveredBegin = 0;
         std::uint64_t coveredEnd = 0;
         std::uint64_t copiedBytes = 0;
+        static const bool batchZeros = std::getenv("APS5_BATCH_RESIDENT_ZERO") != nullptr;
+        ResidentBuffer::ZeroBatch zeroBatch;
+        auto* batch = batchZeros ? &zeroBatch : nullptr;
         for (const auto& range : lease) {
             if (!range->HostReadable() || !range->gpu) continue;
             validate(range->address, range->bytes);
@@ -6088,7 +6091,7 @@ void GuestBufferMemory::AcquireRegistered() {
                         part.hostBacked = true;
                         part.direct = piece.entry;
                     } else {
-                        part.mirror = acquireMirror(context, range, blocks, true, piece.begin, piece.end - piece.begin);
+                        part.mirror = acquireMirror(context, range, blocks, true, piece.begin, piece.end - piece.begin, false, batch);
                         lap(timing.mirrorsUs, at, "mirrors");
                         Require(part.mirror != nullptr, "a partial heap import has no mirror for its remaining bytes");
                         mirrored = true;
@@ -6110,7 +6113,7 @@ void GuestBufferMemory::AcquireRegistered() {
                 continue;
             }
             if (mirrorsEnabled() && !WasEvicted(range->address)) {
-                region.mirror = acquireMirror(context, range, blocks, range->releasable);
+                region.mirror = acquireMirror(context, range, blocks, range->releasable, 0, 0, false, batch);
                 lap(timing.mirrorsUs, at, "mirrors");
                 if (region.mirror != nullptr) {
                     mirrored = true;
@@ -6159,6 +6162,7 @@ void GuestBufferMemory::AcquireRegistered() {
             const char* reason = !mirrorsEnabled() ? "mirrors disabled by APS5_NO_LEASE_MIRROR" : copied.sparse ? "unreadable pages" : !range->releasable ? "image mirror refused" : nullptr;
             copies.push_back({copied.begin, copied.end, committed, reason, reason == nullptr, overBudget});
         }
+        zeroBatch.Clear();
         releaseImportedMirrors(context, imported);
         for (const auto& region : regions) {
             if (region.mirror != nullptr && region.mirror->heap && !region.mirror->sparse) heaps.push_back(region.mirror.get());

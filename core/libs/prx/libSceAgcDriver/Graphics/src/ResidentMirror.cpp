@@ -351,22 +351,63 @@ void SetResidentAddressSpaceLimit(std::uint64_t bytes) {
     devices.limit = bytes;
 }
 
-std::shared_ptr<ResidentBuffer> ResidentBuffer::Create(const Context& context, std::uint64_t base, std::uint64_t bytes, const GuestRuns& backed) {
+std::shared_ptr<ResidentBuffer> ResidentBuffer::Create(const Context& context, std::uint64_t base, std::uint64_t bytes, const GuestRuns& backed, ZeroBatch* batch) {
     if (!context.sparseBinding || !context.sparseResidencyBuffer || !context.sparseResidencyAliased) return nullptr;
     const auto first = base / BlockSize * BlockSize;
     const auto size = (base - first + bytes + BlockSize - 1) / BlockSize * BlockSize;
-    {
+    const auto reserve = [&] {
         auto& devices = Devices();
         std::lock_guard lock(devices.mutex);
         const auto limit = devices.limit != 0 ? std::min(devices.limit, context.limits.sparseAddressSpaceSize) : context.limits.sparseAddressSpaceSize;
         auto& used = devices.addressSpace[context.device];
-        if (size > limit || used > limit - size) return nullptr;
+        if (size > limit || used > limit - size) return false;
         used += size;
+        return true;
+    };
+    const auto single = [&]() -> std::shared_ptr<ResidentBuffer> {
+        if (!reserve()) return nullptr;
+        return std::shared_ptr<ResidentBuffer>(new ResidentBuffer(context, base, bytes, backed));
+    };
+    if (batch == nullptr) return single();
+    if (!backed.empty() || size == 0 || size > (1ull << 20u)) {
+        batch->Clear();
+        batch->size = 0;
+        return single();
     }
-    return std::shared_ptr<ResidentBuffer>(new ResidentBuffer(context, base, bytes, backed));
+    if (batch->device != context.device || batch->size != size) {
+        batch->Clear();
+        batch->device = context.device;
+        batch->size = size;
+        return single();
+    }
+    if (batch->spares.empty()) {
+        constexpr std::size_t Count = 8;
+        PerformanceTimer trace("Resources.ResidentMirrorZeroBatch");
+        std::array<std::vector<VkSparseMemoryBind>, Count> pending;
+        std::vector<std::shared_ptr<ResidentBuffer>> created;
+        std::vector<VkSparseBufferMemoryBindInfo> binds;
+        created.reserve(Count);
+        binds.reserve(Count);
+        for (std::size_t index = 0; index < Count && reserve(); ++index) {
+            auto item = std::shared_ptr<ResidentBuffer>(new ResidentBuffer(context, base, bytes, {}, &pending[index]));
+            binds.push_back({item->buffer, static_cast<std::uint32_t>(pending[index].size()), pending[index].data()});
+            created.push_back(std::move(item));
+        }
+        if (created.empty()) return nullptr;
+        trace.Mark("prepare");
+        submitBatch(context, binds);
+        trace.Mark("bind");
+        for (auto& item : created) item->resolveAddress();
+        batch->spares = std::move(created);
+    }
+    auto result = std::move(batch->spares.back());
+    batch->spares.pop_back();
+    result->origin = first;
+    result->lead = base - first;
+    return result;
 }
 
-ResidentBuffer::ResidentBuffer(const Context& context, std::uint64_t base, std::uint64_t bytes, const GuestRuns& backed) : context(context) {
+ResidentBuffer::ResidentBuffer(const Context& context, std::uint64_t base, std::uint64_t bytes, const GuestRuns& backed, std::vector<VkSparseMemoryBind>* deferred) : context(context) {
     PerformanceTimer trace("Resources.ResidentMirrorCreate");
     origin = base / BlockSize * BlockSize;
     lead = base - origin;
@@ -419,16 +460,24 @@ ResidentBuffer::ResidentBuffer(const Context& context, std::uint64_t base, std::
             index = last;
         }
         trace.Mark("prepare_bindings");
-        submit(binds);
-        trace.Mark("bind_sparse");
-        const VkBufferDeviceAddressInfo addressInfo{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buffer};
-        address = context.Function<PFN_vkGetBufferDeviceAddressKHR>("vkGetBufferDeviceAddressKHR")(context.device, &addressInfo);
-        if (address == 0) fail("vkGetBufferDeviceAddressKHR of a resident heap mirror", VK_ERROR_UNKNOWN);
-        trace.Mark("device_address");
+        if (deferred != nullptr) {
+            *deferred = std::move(binds);
+        } else {
+            submit(binds);
+            trace.Mark("bind_sparse");
+            resolveAddress();
+            trace.Mark("device_address");
+        }
     } catch (...) {
         release();
         throw;
     }
+}
+
+void ResidentBuffer::resolveAddress() {
+    const VkBufferDeviceAddressInfo addressInfo{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buffer};
+    address = context.Function<PFN_vkGetBufferDeviceAddressKHR>("vkGetBufferDeviceAddressKHR")(context.device, &addressInfo);
+    if (address == 0) fail("vkGetBufferDeviceAddressKHR of a resident heap mirror", VK_ERROR_UNKNOWN);
 }
 
 ResidentBuffer::~ResidentBuffer() {
@@ -671,12 +720,16 @@ void ResidentBuffer::FlushChanged(const Context& context) {
 }
 
 void ResidentBuffer::submit(const std::vector<VkSparseMemoryBind>& binds) {
+    const VkSparseBufferMemoryBindInfo bufferBinds{buffer, static_cast<std::uint32_t>(binds.size()), binds.data()};
+    submitBatch(context, std::span(&bufferBinds, 1));
+}
+
+void ResidentBuffer::submitBatch(const Context& context, std::span<const VkSparseBufferMemoryBindInfo> binds) {
     PerformanceTimer trace("Resources.ResidentMirrorBind");
     const bool ownQueue = context.sparseQueue != VK_NULL_HANDLE && context.sparseQueueMutex != nullptr;
-    const VkSparseBufferMemoryBindInfo bufferBinds{buffer, static_cast<std::uint32_t>(binds.size()), binds.data()};
     VkBindSparseInfo bind{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
-    bind.bufferBindCount = 1;
-    bind.pBufferBinds = &bufferBinds;
+    bind.bufferBindCount = static_cast<std::uint32_t>(binds.size());
+    bind.pBufferBinds = binds.data();
     const VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkFence fence = VK_NULL_HANDLE;
     if (const auto result = context.Function<PFN_vkCreateFence>("vkCreateFence")(context.device, &fenceInfo, nullptr, &fence); result != VK_SUCCESS) fail("vkCreateFence of a resident heap mirror bind", result);

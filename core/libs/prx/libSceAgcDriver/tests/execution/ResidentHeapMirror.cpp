@@ -275,6 +275,37 @@ void CheckHeld(std::uint64_t before, std::uint64_t written, const std::string& s
     Require(held == written, "resident heap mirror: " + step + ": the heap mirrors of two " + std::to_string(HeapBytes >> 10u) + " KiB heaps hold " + std::to_string(held >> 10u) + " KiB of device memory; the guest and the GPU wrote " + std::to_string(written >> 10u) + " KiB of them");
 }
 
+void ZeroBatchTests(AgcDriver::VulkanDevice& device) {
+    using AgcDriver::Graphics::ResidentBuffer;
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    ResidentBuffer::ZeroBatch batch;
+    std::vector<std::shared_ptr<ResidentBuffer>> buffers;
+    constexpr std::uint64_t base = 16 * Block;
+    for (std::uint64_t index = 0; index < 10; ++index) {
+        const auto origin = base + index * Block;
+        auto item = ResidentBuffer::Create(context, origin + 16, Block - 16, {}, &batch);
+        Require(item != nullptr && item->Origin() == origin && item->DeviceAddress() != 0 && item->BoundBytes() == 0, "zero batch did not adopt the requested range");
+        if (index == 1) Require(batch.ReadyCount() == 7, "zero batch did not prepare eight buffers");
+        for (const auto& other : buffers) Require(other->Handle() != item->Handle() && other->DeviceAddress() != item->DeviceAddress(), "zero batch reused a live buffer");
+        buffers.push_back(std::move(item));
+    }
+    batch.Clear();
+    ResidentBuffer::FlushChanged(context);
+    std::array<std::byte, 16> bytes{};
+    std::array<std::byte, 16> pattern{};
+    pattern.fill(std::byte{0x5a});
+    buffers[1]->Bind({{base + Block, base + 2 * Block}});
+    buffers[1]->Store(base + Block + 16, pattern);
+    buffers[1]->MarkChanged(base + Block + 16, base + Block + 32);
+    ResidentBuffer::FlushChanged(context);
+    for (std::size_t index = 0; index < buffers.size(); ++index) {
+        buffers[index]->ReadDevice(base + index * Block + 16, bytes);
+        Require(bytes == (index == 1 ? pattern : std::array<std::byte, 16>{}), "zero batch readback or rebind isolation failed");
+    }
+    std::puts("resident zero batch readback passed");
+}
+
 void ResidentTests(AgcDriver::VulkanDevice& device) {
     GuestHeap read(false);
     GuestHeap written(true);
@@ -860,6 +891,7 @@ int main() {
             return VulkanTestSkipped;
         }
         if (sparse) {
+            ZeroBatchTests(*device);
             ResidentTests(*device);
             StagingChunkTests(*device);
             ReusedAddressTests(*device);
