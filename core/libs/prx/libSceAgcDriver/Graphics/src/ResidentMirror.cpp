@@ -18,6 +18,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -35,6 +36,11 @@ constexpr VkDeviceSize StagingChunkBytes = VkDeviceSize{32} << 20u;
 constexpr std::uint64_t SlabBytes = std::uint64_t{16} << 20u;
 constexpr std::uint32_t SlabBlocks = static_cast<std::uint32_t>(SlabBytes / BlockSize);
 constexpr std::uint64_t ZeroBytes = SlabBytes;
+bool strictZero(const Context& context) {
+    static const bool enabled = std::getenv("APS5_STRICT_SPARSE_ZERO") != nullptr;
+    return enabled && context.sparseResidencyBuffer && context.residencyNonResidentStrict;
+}
+
 constexpr VkAccessFlags TransferredAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
 
 [[noreturn]] void fail(const char* step, VkResult result) {
@@ -372,7 +378,7 @@ std::shared_ptr<ResidentBuffer> ResidentBuffer::Create(const Context& context, s
         if (!reserve()) return nullptr;
         return std::shared_ptr<ResidentBuffer>(new ResidentBuffer(context, base, bytes, backed));
     };
-    if (batch == nullptr) return single();
+    if (batch == nullptr || strictZero(context)) return single();
     if (!backed.empty() || size == 0 || size > (1ull << 20u)) {
         batch->Clear();
         batch->size = 0;
@@ -421,6 +427,8 @@ ResidentBuffer::ResidentBuffer(const Context& context, std::uint64_t base, std::
     try {
         VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         info.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_ALIASED_BIT;
+        const bool strict = strictZero(context);
+        if (strict) info.flags |= VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
         info.size = size;
         info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         const std::array<std::uint32_t, 2> families{context.queueFamily, context.sparseFamily};
@@ -460,6 +468,10 @@ ResidentBuffer::ResidentBuffer(const Context& context, std::uint64_t base, std::
                 ++index;
                 continue;
             }
+            if (strict) {
+                ++index;
+                continue;
+            }
             auto last = index;
             while (last < slots.size() && !wanted[last] && (last - index + 1) * BlockSize <= ZeroBytes) ++last;
             binds.push_back({index * BlockSize, (last - index) * BlockSize, memory->Zero(), 0, 0});
@@ -469,7 +481,7 @@ ResidentBuffer::ResidentBuffer(const Context& context, std::uint64_t base, std::
         if (deferred != nullptr) {
             *deferred = std::move(binds);
         } else {
-            submit(binds);
+            if (!binds.empty()) submit(binds);
             trace.Mark("bind_sparse");
             resolveAddress();
             trace.Mark("device_address");

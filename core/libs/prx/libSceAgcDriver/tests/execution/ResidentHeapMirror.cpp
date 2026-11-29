@@ -286,7 +286,8 @@ void ZeroBatchTests(AgcDriver::VulkanDevice& device) {
         const auto origin = base + index * Block;
         auto item = ResidentBuffer::Create(context, origin + 16, Block - 16, {}, &batch);
         Require(item != nullptr && item->Origin() == origin && item->DeviceAddress() != 0 && item->BoundBytes() == 0, "zero batch did not adopt the requested range");
-        if (index == 1) Require(batch.ReadyCount() == 7, "zero batch did not prepare eight buffers");
+        const bool strict = context.residencyNonResidentStrict && std::getenv("APS5_STRICT_SPARSE_ZERO") != nullptr;
+        if (index == 1) Require(batch.ReadyCount() == (strict ? 0u : 7u), "unexpected zero buffer preparation");
         for (const auto& other : buffers) Require(other->Handle() != item->Handle() && other->DeviceAddress() != item->DeviceAddress(), "zero batch reused a live buffer");
         buffers.push_back(std::move(item));
     }
