@@ -351,6 +351,10 @@ void SetResidentAddressSpaceLimit(std::uint64_t bytes) {
     devices.limit = bytes;
 }
 
+std::shared_ptr<ResidentBuffer> ResidentBuffer::Create(const Context& context, std::uint64_t base, std::uint64_t bytes, const GuestRuns& backed) {
+    return Create(context, base, bytes, backed, nullptr);
+}
+
 std::shared_ptr<ResidentBuffer> ResidentBuffer::Create(const Context& context, std::uint64_t base, std::uint64_t bytes, const GuestRuns& backed, ZeroBatch* batch) {
     if (!context.sparseBinding || !context.sparseResidencyBuffer || !context.sparseResidencyAliased) return nullptr;
     const auto first = base / BlockSize * BlockSize;
@@ -406,6 +410,8 @@ std::shared_ptr<ResidentBuffer> ResidentBuffer::Create(const Context& context, s
     result->lead = base - first;
     return result;
 }
+
+ResidentBuffer::ResidentBuffer(const Context& context, std::uint64_t base, std::uint64_t bytes, const GuestRuns& backed) : ResidentBuffer(context, base, bytes, backed, nullptr) {}
 
 ResidentBuffer::ResidentBuffer(const Context& context, std::uint64_t base, std::uint64_t bytes, const GuestRuns& backed, std::vector<VkSparseMemoryBind>* deferred) : context(context) {
     PerformanceTimer trace("Resources.ResidentMirrorCreate");
